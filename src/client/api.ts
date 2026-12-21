@@ -68,10 +68,21 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  let parsed: unknown = null;
+  let validJson = false;
+  try {
+    parsed = await res.json();
+    validJson = parsed !== null && typeof parsed === 'object';
+  } catch {
+    validJson = false;
+  }
+  const data = (validJson ? parsed : {}) as Record<string, unknown>;
   if (!res.ok) {
     const msg = typeof data.fehler === 'string' ? data.fehler : `HTTP ${res.status}`;
     throw new Error(msg);
+  }
+  if (!validJson) {
+    throw new Error('Ungültige Server-Antwort (kein JSON).');
   }
   return data as T;
 }

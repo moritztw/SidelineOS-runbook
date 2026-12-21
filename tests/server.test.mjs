@@ -231,7 +231,7 @@ test('Backend Entity-Hooks: Calendar Batch-Summary, searchEntities & resolveEnti
   const resolved = await backendPlugin.resolveEntities(
     {
       requests: [
-        { uri: 'sideline://runbook/preset/next-runbook', entityType: 'next-runbook', id: 'next-runbook' },
+        { uri: 'sideline://runbook/preset/next-runbook', entityType: 'preset', id: 'next-runbook' },
         { uri: 'sideline://runbook/plan/fremd_id_999', entityType: 'plan', id: 'fremd_id_999' },
       ],
     },

@@ -97,8 +97,8 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
     setError(null);
     try {
       const data = await runbookApi.bootstrap(ctx);
-      setRunbooks(data.runbooks);
-      setCustomBlockDefs(data.blockDefinitions);
+      setRunbooks(Array.isArray(data.runbooks) ? data.runbooks : []);
+      setCustomBlockDefs(Array.isArray(data.blockDefinitions) ? data.blockDefinitions : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Runbooks konnten nicht geladen werden.');
     } finally {

@@ -304,22 +304,26 @@ export const BUILTIN_BLOCK_DEFINITIONS: readonly BlockDefinition[] = [
 
 export function resolveBlockDefinition(
   slug: string,
-  customDefs: readonly BlockDefinition[]
+  customDefs?: readonly BlockDefinition[] | null
 ): BlockDefinition {
-  const custom = customDefs.find((d) => d.slug === slug);
+  const custom = Array.isArray(customDefs) ? customDefs.find((d) => d.slug === slug) : undefined;
   if (custom) return custom;
   const builtin = BUILTIN_BLOCK_DEFINITIONS.find((d) => d.slug === slug);
   if (builtin) return builtin;
   return BUILTIN_BLOCK_DEFINITIONS[3]; // standard_slot fallback
 }
 
-export function listAllBlockDefinitions(customDefs: readonly BlockDefinition[]): BlockDefinition[] {
+export function listAllBlockDefinitions(
+  customDefs?: readonly BlockDefinition[] | null
+): BlockDefinition[] {
   const merged = new Map<string, BlockDefinition>();
   for (const def of BUILTIN_BLOCK_DEFINITIONS) {
     merged.set(def.slug, def);
   }
-  for (const def of customDefs) {
-    merged.set(def.slug, def);
+  if (Array.isArray(customDefs)) {
+    for (const def of customDefs) {
+      merged.set(def.slug, def);
+    }
   }
   return Array.from(merged.values());
 }

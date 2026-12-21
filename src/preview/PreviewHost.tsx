@@ -283,11 +283,18 @@ export function PreviewHost() {
     };
   }, [scopeType, persona, spaceStatus, isReadOnly]);
 
-  // Verdrahtet den echten Plugin-Fetch-Client direkt mit dem echten `backendPlugin.handleRequest`
-  // plus lose gekoppelten Mock-Antworten für `attendance` & `pdfme`!
-  useEffect(() => {
-    const host = globalThis as Record<string, unknown>;
-    host.__SIDELINEOS_RUNBOOK_FETCH__ = async (url: string, init?: RequestInit) => {
+  // Synchroner Ref-Wrapper stellt sicher, dass Kind-useEffects beim Erst-Mount sofort
+  // das echte `backendPlugin.handleRequest` erreichen (kein Fallback auf Vite-HTML!).
+  const fetchContextRef = useRef({ backendCtx, scopeType, spaceStatus });
+  fetchContextRef.current = { backendCtx, scopeType, spaceStatus };
+
+  const previewFetchImpl = useRef<((url: string, init?: RequestInit) => Promise<Response>) | null>(
+    null
+  );
+  if (!previewFetchImpl.current) {
+    previewFetchImpl.current = async (url: string, init?: RequestInit) => {
+      const { backendCtx: currCtx, scopeType: currScope, spaceStatus: currStatus } =
+        fetchContextRef.current;
       const method = (init?.method ?? 'GET').toUpperCase();
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
 
@@ -298,12 +305,12 @@ export function PreviewHost() {
           {
             method,
             path: rbMatch[1],
-            scope: scopeType,
+            scope: currScope,
             params: {},
             query: {},
             body,
           },
-          backendCtx
+          currCtx
         );
         return new Response(JSON.stringify(res.body ?? {}), {
           status: res.status,
@@ -366,8 +373,11 @@ export function PreviewHost() {
           );
         }
         if (url.includes('/handoffs')) {
-          if (url.includes('/spaces/') && (spaceStatus === 'ARCHIVED' || spaceStatus === 'LOCKED')) {
-            return new Response(JSON.stringify({ fehler: 'Space schreibgeschützt' }), { status: 409 });
+          if (url.includes('/spaces/') && (currStatus === 'ARCHIVED' || currStatus === 'LOCKED')) {
+            return new Response(JSON.stringify({ fehler: 'Space schreibgeschützt' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
           }
           return new Response(
             JSON.stringify({
@@ -381,9 +391,23 @@ export function PreviewHost() {
         }
       }
 
-      return new Response(JSON.stringify({ fehler: 'Unbekannte Route' }), { status: 404 });
+      return new Response(JSON.stringify({ fehler: 'Unbekannte Route' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
     };
-  }, [backendCtx, spaceStatus]);
+  }
+  (globalThis as Record<string, unknown>).__SIDELINEOS_RUNBOOK_FETCH__ = previewFetchImpl.current;
+
+  useEffect(() => {
+    const host = globalThis as Record<string, unknown>;
+    host.__SIDELINEOS_RUNBOOK_FETCH__ = previewFetchImpl.current;
+    return () => {
+      if (host.__SIDELINEOS_RUNBOOK_FETCH__ === previewFetchImpl.current) {
+        delete host.__SIDELINEOS_RUNBOOK_FETCH__;
+      }
+    };
+  }, []);
 
   const frontendCtx = useMemo<PluginLaufzeitKontext>(
     () => {
@@ -485,7 +509,7 @@ export function PreviewHost() {
           requests: [
             {
               uri: 'sideline://runbook/preset/next-runbook',
-              entityType: 'next-runbook',
+              entityType: 'preset',
               id: 'next-runbook',
             },
           ],

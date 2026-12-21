@@ -5,11 +5,11 @@
   "version": "1.0.0",
   "sdkVersion": "3.0",
   "minCoreVersion": "0.3.0",
-  "autor": "moritztw",
-  "lizenz": "AGPL-3.0-only",
-  "repositoryUrl": "https://github.com/moritztw/SidelineOS-runbook",
   "catalogCategory": "organisation",
   "icon": "clipboard-check",
+  "author": "moritztw",
+  "repositoryUrl": "https://github.com/moritztw/SidelineOS-runbook",
+  "storagePrefix": "plugins/runbook",
   "permissions": [
     "db:plugin-schema",
     "grants:manage",
@@ -73,12 +73,16 @@
       }
     },
     {
+      "type": "preset",
+      "presetId": "next-runbook",
       "kind": "preset",
-      "type": "next-runbook",
       "label": "Nächstes Event-Runbook",
       "description": "Zeigt den nächsten anstehenden Ablaufplan mit Zeitfenster, Treffpunkt und offenen Checkpunkten.",
+      "icon": "clipboard-check",
       "scopes": ["user", "space"],
       "modes": ["card", "embed"],
+      "pickerEnabled": true,
+      "pinnableToHome": true,
       "defaultPinned": true,
       "defaultSpan": "half",
       "allowedSubjectModes": ["space", "viewer", "pin_creator", "member"],
@@ -111,7 +115,7 @@
   "entityRoutes": [
     {
       "entityType": "plan",
-      "routePattern": "/plan/:id"
+      "routeTemplate": "plan/:id"
     }
   ]
 }

@@ -23,6 +23,19 @@ test('Manifest-Vertrag (SDK v3.0): plugin.json vollständig & regelkonform', asy
   assert.ok(manifest.permissions.includes('ui:entity-embed'));
   assert.equal(manifest.entitySlots.length, 3);
   assert.equal(manifest.entities.length, 2);
+  assert.equal(typeof manifest.author, 'string');
+
+  // Strikte Prüfung analog SidelineOS-core validierePluginManifestV3
+  for (const ent of manifest.entities) {
+    assert.match(ent.type, /^[a-z0-9][a-z0-9_-]{0,39}$/);
+    if (ent.kind === 'preset') {
+      assert.equal(ent.type, 'preset');
+      assert.equal(typeof ent.presetId, 'string', `Preset "${ent.label}" benötigt presetId`);
+      assert.match(ent.presetId, /^[a-z0-9][a-z0-9_-]{0,63}$/);
+    }
+  }
+  assert.ok(Array.isArray(manifest.entityRoutes) && manifest.entityRoutes.length === 1);
+  assert.equal(manifest.entityRoutes[0].routeTemplate, 'plan/:id');
 });
 
 test('Build- & CSS-Zero-Leak-Vertrag: dist/client.js, dist/client.css & dist/server.js', async () => {
@@ -39,9 +52,15 @@ test('Build- & CSS-Zero-Leak-Vertrag: dist/client.js, dist/client.css & dist/ser
   assert.equal(clientJs.includes('window.confirm('), false);
   assert.equal(clientJs.includes('window.prompt('), false);
 
-  // 2. Server importiert @sidelineos/plugin-sdk niemals zur Laufzeit
+  // 2. Server importiert @sidelineos/plugin-sdk niemals zur Laufzeit & ist direkt in Node 22 ladbar
   assert.equal(serverJs.includes('@sidelineos/plugin-sdk'), false);
   assert.ok(serverJs.includes('backendPlugin'));
+  const loadedServer = await import(`file://${path.join(ROOT_DIR, 'dist/server.js')}?t=${Date.now()}`);
+  const bp = loadedServer.backendPlugin ?? loadedServer.default;
+  assert.equal(bp?.manifest?.id, 'runbook');
+  assert.ok(Array.isArray(bp?.migrations) && bp.migrations.length >= 1);
+  assert.equal(typeof bp.migrations[0].name, 'string');
+  assert.equal(typeof bp.migrations[0].sql, 'string');
 
   // 3. CSS strikt auf .sl-runbook-scope isoliert, kein globales @import "tailwindcss"
   assert.equal(clientCss.includes('@import "tailwindcss"'), false);

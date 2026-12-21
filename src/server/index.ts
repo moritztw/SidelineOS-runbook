@@ -1396,12 +1396,12 @@ export const backendPlugin: SidelineBackendPlugin = {
     const q = (params.query ?? '').trim().toLowerCase();
     const limit = Math.min(50, Math.max(1, params.limit ?? 20));
 
-    if (!params.entityType || params.entityType === 'next-runbook') {
+    if (!params.entityType || params.entityType === 'preset' || params.entityType === 'next-runbook') {
       items.push({
         uri: 'sideline://runbook/preset/next-runbook',
         kind: 'preset',
         pluginId: 'runbook',
-        entityType: 'next-runbook',
+        entityType: 'preset',
         id: 'next-runbook',
         title: 'Nächstes Event-Runbook',
         subtitle: 'Automatische Vorschau des nächsten anstehenden Ablaufplans',
@@ -1461,7 +1461,7 @@ export const backendPlugin: SidelineBackendPlugin = {
             uri: reqItem.uri,
             kind: 'preset',
             pluginId: 'runbook',
-            entityType: 'next-runbook',
+            entityType: 'preset',
             id: 'next-runbook',
             accessible: true,
             title: 'Nächstes Event-Runbook',
@@ -1477,12 +1477,12 @@ export const backendPlugin: SidelineBackendPlugin = {
           uri: reqItem.uri,
           kind: 'preset',
           pluginId: 'runbook',
-          entityType: 'next-runbook',
+          entityType: 'preset',
           id: 'next-runbook',
           accessible: true,
           title: rb.title,
           subtitle: `${rb.startTime} · ${sched.totalDurationMinutes} Min · ${rb.slots.length} Slots`,
-          routeSegment: `/plan/${rb.id}`,
+          routeSegment: `plan/${rb.id}`,
           supportedModes: ['card', 'embed'],
           summaryFields: [
             { label: 'Start', value: rb.startTime },
@@ -1536,7 +1536,7 @@ export const backendPlugin: SidelineBackendPlugin = {
         accessible: true,
         title: rb.title,
         subtitle: `${rb.templateCategory} · Start ${rb.startTime} (${sched.totalDurationMinutes} Min)`,
-        routeSegment: `/plan/${rb.id}`,
+        routeSegment: `plan/${rb.id}`,
         supportedModes: ['chip', 'card', 'embed'],
         summaryFields: [
           { label: 'Kategorie', value: rb.templateCategory },
