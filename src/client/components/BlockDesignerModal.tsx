@@ -101,11 +101,8 @@ export function BlockDesignerModal({
   );
   const [defaultPayload, setDefaultPayload] = useState<BlockPayload>(
     initial?.defaultPayload ?? {
-      richtext: 'Kurze Beschreibung der wiederkehrenden Aufgabe …',
-      checklist: [
-        { id: createId('chk'), text: 'Erster Prüfpunkt', checked: false },
-        { id: createId('chk'), text: 'Zweiter Prüfpunkt', checked: false },
-      ],
+      richtext: '',
+      checklist: [],
     }
   );
   const [defaultRules, setDefaultRules] = useState(initial?.defaultRules ?? createDefaultRules());
@@ -137,16 +134,16 @@ export function BlockDesignerModal({
     setFields((prev) => [...prev, { id: createId('fld'), kind, label: FIELD_KIND_LABELS[kind] }]);
     setDefaultPayload((prev) => {
       if (kind === 'checklist' && !prev.checklist) {
-        return { ...prev, checklist: [{ id: createId('chk'), text: 'Punkt 1', checked: false }] };
+        return { ...prev, checklist: [] };
       }
       if (kind === 'table' && !prev.table) {
         return {
           ...prev,
-          table: { columns: ['Aufgabe', 'Verantwortlich'], rows: [['Vorbereitung', 'Staff']] },
+          table: { columns: ['Spalte 1', 'Spalte 2'], rows: [] },
         };
       }
       if (kind === 'meta' && !prev.metaEntries) {
-        return { ...prev, metaEntries: [{ key: 'Status', value: 'Offen' }] };
+        return { ...prev, metaEntries: [] };
       }
       if (kind === 'richtext' && prev.richtext === undefined) {
         return { ...prev, richtext: '' };

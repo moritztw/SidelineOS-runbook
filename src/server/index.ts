@@ -469,7 +469,24 @@ function createStarterBlankRunbook(params: {
 }): RunbookRecord {
   const id = `rb_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const now = new Date().toISOString();
-  const secId = createId('sec');
+  const metaBlocks: RunbookMetaBlock[] = params.eventSnapshot?.location
+    ? [
+        {
+          id: createId('meta'),
+          runbookId: id,
+          blockTypeSlug: 'location_meta',
+          title: 'Treffpunkt & Ort',
+          sortOrder: 0,
+          payload: {
+            metaEntries: [{ key: 'Ort', value: params.eventSnapshot.location }],
+            richtext: '',
+          },
+          rules: createDefaultRules(),
+          attachments: [],
+        },
+      ]
+    : [];
+
   return {
     id,
     uri: buildRunbookUri(id),
@@ -484,52 +501,9 @@ function createStarterBlankRunbook(params: {
     eventSnapshot: params.eventSnapshot ?? null,
     startTime: parseTimeToMinutes(params.startTime) !== null ? params.startTime! : '18:30',
     endTime: parseTimeToMinutes(params.endTime) !== null ? params.endTime! : null,
-    metaBlocks: [
-      {
-        id: createId('meta'),
-        runbookId: id,
-        blockTypeSlug: 'location_meta',
-        title: 'Treffpunkt & Ort',
-        sortOrder: 0,
-        payload: {
-          metaEntries: [
-            { key: 'Ort / Platz', value: params.eventSnapshot?.location ?? 'Hauptplatz 1' },
-            { key: 'Treffpunkt', value: '15 Min vor Start' },
-          ],
-          richtext: '',
-        },
-        rules: createDefaultRules(),
-        attachments: [],
-      },
-    ],
-    sections: [
-      {
-        id: secId,
-        runbookId: id,
-        title: 'Start & Warmup',
-        layout: 'full',
-        sortOrder: 0,
-        tracks: [],
-      },
-    ],
-    slots: [
-      {
-        id: createId('slot'),
-        runbookId: id,
-        sectionId: secId,
-        trackId: 'shared',
-        mergeTrackIds: [],
-        blockTypeSlug: 'standard_slot',
-        title: 'Gemeinsames Warmup',
-        sortOrder: 0,
-        durationMode: 'fixed_duration',
-        durationMinutes: 15,
-        fixedStartTime: null,
-        payload: { richtext: 'Dynamisches Aufwärmen und Aktivierung.' },
-        rules: createDefaultRules(),
-        attachments: [],
-      },
-    ],
+    metaBlocks,
+    sections: [],
+    slots: [],
     couplings: [],
     createdBy: params.createdBy,
     createdAt: now,
