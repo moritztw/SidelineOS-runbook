@@ -1,0 +1,6 @@
+{
+  "name": "SidelineOS-runbook",
+  "description": "Modulares Event-Runbook- und Ablaufplanungs-Plugin für SidelineOS (SDK v3.0) mit hybrider Zeitketten-Engine, koppelbaren parallelen Tracks, Block-Baukasten und Cross-Plugin-Integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

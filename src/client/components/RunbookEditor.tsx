@@ -1,0 +1,671 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  BookmarkPlus,
+  Calendar,
+  CheckCircle2,
+  Filter,
+  LayoutTemplate,
+  Plus,
+  Users,
+} from 'lucide-react';
+import type { PluginLaufzeitKontext } from '@sidelineos/plugin-sdk';
+import {
+  clonePayloadWithFreshIds,
+  createId,
+  resolveBlockDefinition,
+} from '../../domain/blocks';
+import {
+  canEditBlock,
+  isResponsibleForBlock,
+  isRunbookManager,
+} from '../../domain/rules';
+import { computeRunbookSchedule } from '../../domain/timing';
+import {
+  parseEventIdFromUri,
+  type ActorContext,
+  type AttendanceSummaryData,
+  type BlockAttachment,
+  type BlockDefinition,
+  type BlockPayload,
+  type BlockRuleSet,
+  type CouplingMode,
+  type RunbookMetaBlock,
+  type RunbookRecord,
+  type TimelineSlot,
+} from '../../domain/types';
+import { fetchAttendanceSummary } from '../api';
+import { BlockContentCard, type AvailableMemberOption } from './BlockRenderer';
+import { TimelineView } from './TimelineView';
+
+type PerspectiveFilter =
+  | { kind: 'all' }
+  | { kind: 'mine_responsible' }
+  | { kind: 'mine_editable' }
+  | { kind: 'tag'; tag: string };
+
+interface RunbookEditorProps {
+  ctx: PluginLaufzeitKontext;
+  runbook: RunbookRecord;
+  templates: RunbookRecord[];
+  allBlockDefs: BlockDefinition[];
+  availableTags: string[];
+  availableMembers: AvailableMemberOption[];
+  memberNamesByUuid: Record<string, string>;
+  embeddedInCalendar?: boolean;
+  onUpdateRunbook: (patch: Partial<RunbookRecord>) => Promise<void>;
+  onPatchSlot: (slotId: string, patch: Record<string, unknown>) => Promise<void>;
+  onPatchMetaBlock: (blockId: string, patch: Record<string, unknown>) => Promise<void>;
+  onAddCoupling: (payload: {
+    targetSlotId: string;
+    dependsOnSlotId: string;
+    mode: CouplingMode;
+    label?: string;
+  }) => Promise<void>;
+  onRemoveCoupling: (couplingId: string) => Promise<void>;
+  onSaveAsTemplate: (title: string) => Promise<void>;
+  onApplyTemplate: (templateId: string) => Promise<void>;
+  onOpenBlockDesignerFromExisting: (draft: Partial<BlockDefinition>) => void;
+}
+
+export function RunbookEditor({
+  ctx,
+  runbook,
+  templates,
+  allBlockDefs,
+  availableTags,
+  availableMembers,
+  memberNamesByUuid,
+  embeddedInCalendar = false,
+  onUpdateRunbook,
+  onPatchSlot,
+  onPatchMetaBlock,
+  onAddCoupling,
+  onRemoveCoupling,
+  onSaveAsTemplate,
+  onApplyTemplate,
+  onOpenBlockDesignerFromExisting,
+}: RunbookEditorProps) {
+  const [filter, setFilter] = useState<PerspectiveFilter>({ kind: 'all' });
+  const [addingMeta, setAddingMeta] = useState(false);
+  const [attendance, setAttendance] = useState<AttendanceSummaryData>({
+    available: false,
+    acceptedCount: 0,
+    maybeCount: 0,
+    declinedCount: 0,
+    openCount: 0,
+    byTag: {},
+  });
+  const [savingTpl, setSavingTpl] = useState(false);
+
+  const actor: ActorContext = useMemo(
+    () => ({
+      userUuid: ctx.user.uuid,
+      displayName: ctx.user.vollerName,
+      effectiveRole: ctx.effectiveRole,
+      userTags: ctx.userTags ?? [],
+      isReadOnly: ctx.isReadOnly,
+      scopeType: ctx.activeScope.type,
+      scopeId: ctx.space?.id ?? ctx.user.uuid,
+    }),
+    [ctx]
+  );
+
+  const manager = isRunbookManager(runbook, actor);
+  const schedule = useMemo(() => computeRunbookSchedule(runbook), [runbook]);
+  const eventId = parseEventIdFromUri(runbook.eventUri);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchAttendanceSummary(ctx, eventId).then((res) => {
+      if (!cancelled) setAttendance(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx, eventId]);
+
+  const metaBlockDefs = allBlockDefs.filter(
+    (d) => d.placement === 'meta' || d.placement === 'both'
+  );
+
+  const allTrackLabels = Array.from(
+    new Set(runbook.sections.flatMap((s) => s.tracks.map((t) => t.label)))
+  );
+
+  const filterMatchesBlock = (
+    rules: BlockRuleSet,
+    trackLabel?: string,
+    trackTag?: string | null
+  ): boolean => {
+    if (filter.kind === 'all') return true;
+    if (filter.kind === 'mine_responsible') return isResponsibleForBlock(rules, actor);
+    if (filter.kind === 'mine_editable') return canEditBlock(rules, runbook, actor);
+    if (filter.kind === 'tag') {
+      const target = filter.tag.toLowerCase();
+      if (rules.visibleFor.allMembers) return true;
+      if (rules.visibleFor.tags.some((t) => t.toLowerCase() === target)) return true;
+      if (trackTag && trackTag.toLowerCase() === target) return true;
+      if (trackLabel && trackLabel.toLowerCase() === target) return true;
+      return false;
+    }
+    return true;
+  };
+
+  const visibleMetaBlocks = useMemo(
+    () =>
+      [...runbook.metaBlocks]
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .filter((b) => filterMatchesBlock(b.rules)),
+    [runbook.metaBlocks, filter, actor]
+  );
+
+  const visibleSlotIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const slot of runbook.slots) {
+      const sec = runbook.sections.find((s) => s.id === slot.sectionId);
+      const track = sec?.tracks.find((t) => t.id === slot.trackId);
+      const mergedTracks = sec?.tracks.filter((t) => slot.mergeTrackIds.includes(t.id)) ?? [];
+      const matchesSingle = filterMatchesBlock(slot.rules, track?.label, track?.tag);
+      const matchesMerged = mergedTracks.some((mt) =>
+        filterMatchesBlock(slot.rules, mt.label, mt.tag)
+      );
+      if (matchesSingle || matchesMerged) ids.add(slot.id);
+    }
+    return ids;
+  }, [runbook.slots, runbook.sections, filter, actor]);
+
+  const handleAddMetaBlock = async (def: BlockDefinition) => {
+    const newBlock: RunbookMetaBlock = {
+      id: createId('meta'),
+      runbookId: runbook.id,
+      blockTypeSlug: def.slug,
+      title: def.name,
+      sortOrder: runbook.metaBlocks.length,
+      payload: clonePayloadWithFreshIds(def.defaultPayload),
+      rules: structuredClone(def.defaultRules),
+      attachments: [],
+    };
+    await onUpdateRunbook({ metaBlocks: [...runbook.metaBlocks, newBlock] });
+    setAddingMeta(false);
+  };
+
+  const handleDeleteMetaBlock = async (blockId: string) => {
+    await onUpdateRunbook({
+      metaBlocks: runbook.metaBlocks.filter((m) => m.id !== blockId),
+    });
+  };
+
+  const suggestedTemplates = templates.filter(
+    (t) =>
+      t.id !== runbook.id &&
+      t.templateCategory.toLowerCase() === runbook.templateCategory.toLowerCase()
+  );
+  const otherTemplates = templates.filter(
+    (t) => t.id !== runbook.id && !suggestedTemplates.some((st) => st.id === t.id)
+  );
+
+  const filterTags = Array.from(
+    new Set([
+      ...availableTags,
+      ...runbook.sections.flatMap((s) => s.tracks.map((t) => t.tag ?? t.label)),
+    ])
+  ).filter(Boolean);
+
+  return (
+    <div
+      className={`grid grid-cols-1 ${
+        embeddedInCalendar ? 'lg:grid-cols-[230px_1fr]' : 'lg:grid-cols-[256px_1fr]'
+      } gap-6 items-start`}
+    >
+      {/* Linke Sidebar: Perspektivwechsel & Vorlagen */}
+      <aside className="space-y-4 sl-rb-no-print lg:sticky lg:top-4">
+        <div className="sl-rb-surface p-4 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-sl-heading">
+            <Filter className="w-3.5 h-3.5 text-sl-muted" />
+            <span>Perspektive</span>
+          </div>
+
+          <div className="space-y-1">
+            {(
+              [
+                {
+                  id: 'all',
+                  label: 'Gesamtplan',
+                  count: runbook.slots.length,
+                  active: filter.kind === 'all',
+                  onClick: () => setFilter({ kind: 'all' }),
+                },
+                {
+                  id: 'mine_responsible',
+                  label: 'Meine Leitung',
+                  count: runbook.slots.filter((s) => isResponsibleForBlock(s.rules, actor)).length,
+                  active: filter.kind === 'mine_responsible',
+                  onClick: () => setFilter({ kind: 'mine_responsible' }),
+                },
+                {
+                  id: 'mine_editable',
+                  label: 'Mein Schreibrecht',
+                  count: runbook.slots.filter((s) => canEditBlock(s.rules, runbook, actor)).length,
+                  active: filter.kind === 'mine_editable',
+                  onClick: () => setFilter({ kind: 'mine_editable' }),
+                },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={item.onClick}
+                className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium sl-rb-transition ${
+                  item.active
+                    ? 'bg-sl-accent text-white'
+                    : 'text-sl-text hover:bg-sl-surface-2'
+                }`}
+              >
+                <span className="truncate">{item.label}</span>
+                <span
+                  className={`sl-rb-mono text-[11px] ${
+                    item.active ? 'text-white/90' : 'text-sl-muted'
+                  }`}
+                >
+                  {item.count}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          {filterTags.length > 0 && (
+            <div className="pt-2.5 border-t border-sl-border space-y-1">
+              <div className="text-[11px] font-medium text-sl-muted mb-1">
+                Gruppen &amp; Tracks
+              </div>
+              {filterTags.map((tag) => {
+                const active = filter.kind === 'tag' && filter.tag === tag;
+                const tagStat = attendance.available ? attendance.byTag[tag] : undefined;
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setFilter({ kind: 'tag', tag })}
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs sl-rb-transition ${
+                      active
+                        ? 'bg-sl-accent text-white font-medium'
+                        : 'text-sl-text hover:bg-sl-surface-2'
+                    }`}
+                  >
+                    <span className="truncate">{tag}</span>
+                    {tagStat && (
+                      <span
+                        className={`sl-rb-mono text-[11px] ${
+                          active ? 'text-white/90' : 'text-sl-muted'
+                        }`}
+                      >
+                        {tagStat.accepted}/{tagStat.total}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Vorlagen-Steuerung */}
+        <div className="sl-rb-surface p-4 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-sl-heading">
+            <LayoutTemplate className="w-3.5 h-3.5 text-sl-muted" />
+            <span>Vorlagen</span>
+          </div>
+
+          {manager && runbook.kind !== 'template' && (
+            <button
+              type="button"
+              disabled={savingTpl}
+              onClick={async () => {
+                setSavingTpl(true);
+                try {
+                  await onSaveAsTemplate(`${runbook.title} (Vorlage)`);
+                } finally {
+                  setSavingTpl(false);
+                }
+              }}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface-2 text-sl-heading hover:bg-sl-canvas whitespace-nowrap shrink-0"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              {savingTpl ? 'Speichert …' : 'Als Vorlage sichern'}
+            </button>
+          )}
+
+          {manager && (suggestedTemplates.length > 0 || otherTemplates.length > 0) && (
+            <div className="space-y-2 pt-1">
+              {suggestedTemplates.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-sl-muted">
+                    Passend zu „{runbook.templateCategory}“
+                  </div>
+                  {suggestedTemplates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => void onApplyTemplate(tpl.id)}
+                      className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-heading truncate"
+                      title={`Vorlage „${tpl.title}“ anwenden`}
+                    >
+                      {tpl.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {otherTemplates.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-sl-muted">Weitere Vorlagen</div>
+                  {otherTemplates.slice(0, 4).map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => void onApplyTemplate(tpl.id)}
+                      className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-text truncate"
+                    >
+                      {tpl.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Rechte Hauptfläche: Ruhiges Dokument */}
+      <div className="space-y-8 min-w-0 max-w-[1120px]">
+        {/* Dokument-Kopf */}
+        <header className="sl-rb-surface p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1 flex-1 min-w-[240px]">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+                <span>
+                  {runbook.kind === 'template'
+                    ? 'Vorlage'
+                    : runbook.eventUri
+                      ? 'Termin-Runbook'
+                      : 'Entwurf'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{runbook.templateCategory}</span>
+                {runbook.eventSnapshot && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runbook.eventUri && ctx.navigateToUri?.(runbook.eventUri)
+                      }
+                      className="inline-flex items-center gap-1 text-sl-accent hover:underline"
+                    >
+                      <Calendar className="w-3 h-3" />
+                      {runbook.eventSnapshot.title}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {manager ? (
+                <input
+                  type="text"
+                  value={runbook.title}
+                  onChange={(e) => void onUpdateRunbook({ title: e.target.value })}
+                  className="w-full bg-transparent sl-rb-display text-2xl font-semibold tracking-tight text-sl-heading focus:outline-none focus:underline"
+                  aria-label="Runbook-Titel"
+                />
+              ) : (
+                <h1 className="sl-rb-display text-2xl font-semibold tracking-tight text-sl-heading">
+                  {runbook.title}
+                </h1>
+              )}
+
+              {manager ? (
+                <input
+                  type="text"
+                  value={runbook.subtitle}
+                  onChange={(e) => void onUpdateRunbook({ subtitle: e.target.value })}
+                  placeholder="Untertitel oder kurzer Ablauf-Kontext …"
+                  className="w-full bg-transparent text-sm text-sl-muted focus:outline-none focus:text-sl-text"
+                />
+              ) : (
+                runbook.subtitle && <p className="text-sm text-sl-muted">{runbook.subtitle}</p>
+              )}
+            </div>
+
+            {/* Start- & Ziel-Endzeit + Status */}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label className="flex items-center gap-1.5 text-sl-muted">
+                <span>Start</span>
+                {manager ? (
+                  <input
+                    type="time"
+                    value={runbook.startTime}
+                    onChange={(e) =>
+                      e.target.value && void onUpdateRunbook({ startTime: e.target.value })
+                    }
+                    className="px-2 py-1 sl-rb-mono rounded border border-sl-border bg-sl-canvas text-sl-heading"
+                  />
+                ) : (
+                  <span className="sl-rb-mono font-semibold text-sl-heading">
+                    {runbook.startTime}
+                  </span>
+                )}
+              </label>
+
+              <label className="flex items-center gap-1.5 text-sl-muted">
+                <span>Ende-Anker</span>
+                {manager ? (
+                  <input
+                    type="time"
+                    value={runbook.endTime ?? ''}
+                    onChange={(e) =>
+                      void onUpdateRunbook({ endTime: e.target.value || null })
+                    }
+                    className="px-2 py-1 sl-rb-mono rounded border border-sl-border bg-sl-canvas text-sl-heading"
+                  />
+                ) : (
+                  <span className="sl-rb-mono font-semibold text-sl-heading">
+                    {runbook.endTime ?? 'Offen'}
+                  </span>
+                )}
+              </label>
+
+              {manager && runbook.kind !== 'template' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onUpdateRunbook({
+                      status: runbook.status === 'published' ? 'draft' : 'published',
+                    })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border font-medium whitespace-nowrap shrink-0 sl-rb-transition ${
+                    runbook.status === 'published'
+                      ? 'border-sl-border bg-sl-surface-2 text-sl-heading'
+                      : 'border-sl-accent bg-sl-accent text-white'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {runbook.status === 'published' ? 'Freigegeben' : 'Freigeben'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Optionale, lose gekoppelte Attendance-Kopfzeile */}
+          {attendance.available && (
+            <div className="pt-3 border-t border-sl-border flex flex-wrap items-center justify-between gap-2 text-xs text-sl-muted">
+              <div className="flex items-center gap-2">
+                <Users className="w-3.5 h-3.5 text-sl-muted" />
+                <span className="font-medium text-sl-heading">Erwartete Teilnahme:</span>
+                <span className="sl-rb-mono text-sl-heading font-semibold">
+                  {attendance.acceptedCount} zugesagt
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="sl-rb-mono">{attendance.maybeCount} unsicher</span>
+                <span aria-hidden="true">·</span>
+                <span className="sl-rb-mono">{attendance.declinedCount} abgesagt</span>
+                <span aria-hidden="true">·</span>
+                <span className="sl-rb-mono">{attendance.openCount} offen</span>
+              </div>
+              {Object.keys(attendance.byTag).length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 sl-rb-mono">
+                  {Object.entries(attendance.byTag).map(([tag, stat], i) => (
+                    <span key={tag}>
+                      {i > 0 && <span className="mr-2 text-sl-border">·</span>}
+                      {tag} {stat.accepted}/{stat.total}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </header>
+
+        {/* Bereich A: Kontext & Meta-Blöcke */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="sl-rb-display text-base font-semibold text-sl-heading">
+                Kontext &amp; Meta-Blöcke
+              </h2>
+              <p className="text-xs text-sl-muted">
+                Treffpunkt, Packlisten, Fokus und eigene Aufgabenblöcke ohne festen Zeitslot.
+              </p>
+            </div>
+            {manager && (
+              <button
+                type="button"
+                onClick={() => setAddingMeta((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:bg-sl-surface-2 whitespace-nowrap shrink-0 sl-rb-no-print"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Meta-Block
+              </button>
+            )}
+          </div>
+
+          {addingMeta && manager && (
+            <div className="p-3.5 rounded-lg border border-sl-border bg-sl-surface-2 flex flex-wrap items-center gap-2 sl-rb-no-print">
+              <span className="text-xs text-sl-muted mr-1">Baustein wählen:</span>
+              {metaBlockDefs.map((def) => (
+                <button
+                  key={def.slug}
+                  type="button"
+                  onClick={() => void handleAddMetaBlock(def)}
+                  className="px-2.5 py-1 text-xs font-medium rounded border border-sl-border bg-sl-surface text-sl-heading hover:border-sl-accent whitespace-nowrap shrink-0"
+                >
+                  {def.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setAddingMeta(false)}
+                className="text-xs text-sl-muted hover:text-sl-heading ml-auto"
+              >
+                Abbrechen
+              </button>
+            </div>
+          )}
+
+          {visibleMetaBlocks.length === 0 ? (
+            <div className="p-6 rounded-lg border border-dashed border-sl-border text-xs text-sl-muted text-center">
+              Keine Meta-Blöcke für die aktive Perspektive sichtbar.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-stretch">
+              {visibleMetaBlocks.map((block) => {
+                const def = resolveBlockDefinition(block.blockTypeSlug, allBlockDefs);
+                const editableContent = canEditBlock(block.rules, runbook, actor);
+                return (
+                  <BlockContentCard
+                    key={block.id}
+                    ctx={ctx}
+                    definition={def}
+                    title={block.title}
+                    payload={block.payload}
+                    rules={block.rules}
+                    attachments={block.attachments}
+                    canEditContent={editableContent}
+                    canEditRules={manager}
+                    availableTags={availableTags}
+                    availableMembers={availableMembers}
+                    availableTrackLabels={allTrackLabels}
+                    memberNamesByUuid={memberNamesByUuid}
+                    onChangeTitle={(nextTitle) =>
+                      void onPatchMetaBlock(block.id, { title: nextTitle })
+                    }
+                    onChangePayload={(nextPayload: BlockPayload) =>
+                      void onPatchMetaBlock(block.id, { payload: nextPayload })
+                    }
+                    onChangeRules={(nextRules: BlockRuleSet) =>
+                      void onPatchMetaBlock(block.id, { rules: nextRules })
+                    }
+                    onAddAttachment={(att: BlockAttachment) =>
+                      void onPatchMetaBlock(block.id, {
+                        attachments: [...block.attachments, att],
+                      })
+                    }
+                    onRemoveAttachment={(attId: string) =>
+                      void onPatchMetaBlock(block.id, {
+                        attachments: block.attachments.filter((a) => a.id !== attId),
+                      })
+                    }
+                    onSaveAsBlockTemplate={
+                      manager
+                        ? () =>
+                            onOpenBlockDesignerFromExisting({
+                              name: block.title,
+                              placement: 'meta',
+                              visual: def.visual,
+                              fields: def.fields,
+                              defaultPayload: block.payload,
+                              defaultRules: block.rules,
+                            })
+                        : undefined
+                    }
+                    onDelete={manager ? () => void handleDeleteMetaBlock(block.id) : undefined}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Bereich B: Timeline mit parallelen Tracks, Koppelungen & Anker-Dauer */}
+        <TimelineView
+          ctx={ctx}
+          runbook={runbook}
+          schedule={schedule}
+          actor={actor}
+          allBlockDefs={allBlockDefs}
+          visibleSlotIds={visibleSlotIds}
+          attendance={attendance}
+          availableTags={availableTags}
+          availableMembers={availableMembers}
+          memberNamesByUuid={memberNamesByUuid}
+          onUpdateStructure={onUpdateRunbook}
+          onPatchSlot={onPatchSlot}
+          onAddCoupling={onAddCoupling}
+          onRemoveCoupling={onRemoveCoupling}
+          onSaveSlotAsBlockTemplate={(slot: TimelineSlot) => {
+            const def = resolveBlockDefinition(slot.blockTypeSlug, allBlockDefs);
+            onOpenBlockDesignerFromExisting({
+              name: slot.title,
+              placement: 'timeline',
+              visual: def.visual,
+              fields: def.fields,
+              defaultDurationMode: slot.durationMode,
+              defaultDurationMinutes: slot.durationMinutes,
+              defaultPayload: slot.payload,
+              defaultRules: slot.rules,
+            });
+          }}
+        />
+      </div>
+    </div>
+  );
+}

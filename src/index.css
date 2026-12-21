@@ -1,0 +1,48 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "./client/styles.css";
+
+@theme {
+  --color-sl-canvas: var(--sl-canvas);
+  --color-sl-surface: var(--sl-surface);
+  --color-sl-surface-2: var(--sl-surface-2);
+  --color-sl-border: var(--sl-border);
+  --color-sl-heading: var(--sl-heading);
+  --color-sl-text: var(--sl-text);
+  --color-sl-muted: var(--sl-muted);
+  --color-sl-accent: var(--sl-accent);
+  --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-sans: 'DM Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+:root {
+  --sl-canvas: #f8f9fb;
+  --sl-surface: #ffffff;
+  --sl-surface-2: #f1f4f8;
+  --sl-border: #e2e7ef;
+  --sl-heading: #0f172a;
+  --sl-text: #334155;
+  --sl-muted: #64748b;
+  --sl-accent: #1d4ed8;
+  --sl-info: #2563eb;
+  --sl-success: #16a34a;
+  --sl-warning: #d97706;
+  --sl-font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --sl-font-sans: 'DM Sans', system-ui, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+.dark {
+  --sl-canvas: #0b1120;
+  --sl-surface: #111827;
+  --sl-surface-2: #182234;
+  --sl-border: #243045;
+  --sl-heading: #f8fafc;
+  --sl-text: #cbd5e1;
+  --sl-muted: #94a3b8;
+  --sl-accent: #3b82f6;
+  --sl-info: #60a5fa;
+  --sl-success: #22c55e;
+  --sl-warning: #f59e0b;
+}

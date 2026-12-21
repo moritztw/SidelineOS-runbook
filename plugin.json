@@ -1,0 +1,117 @@
+{
+  "id": "runbook",
+  "name": "Runbook",
+  "kurzbeschreibung": "Event-Runbooks, Ablaufpläne mit parallelen Tracks, Block-Baukasten und PDF-Export für Termine.",
+  "version": "1.0.0",
+  "sdkVersion": "3.0",
+  "minCoreVersion": "0.3.0",
+  "autor": "moritztw",
+  "lizenz": "AGPL-3.0-only",
+  "repositoryUrl": "https://github.com/moritztw/SidelineOS-runbook",
+  "catalogCategory": "organisation",
+  "icon": "clipboard-check",
+  "permissions": [
+    "db:plugin-schema",
+    "grants:manage",
+    "metrics:emit",
+    "ui:entity-slot",
+    "ui:entity-embed"
+  ],
+  "navigation": {
+    "surface": "app",
+    "scopes": ["user", "space"],
+    "section": "organisation",
+    "order": 25,
+    "layout": "wide",
+    "sidebarGroups": [
+      {
+        "id": "plans",
+        "label": "Ablaufpläne",
+        "items": [
+          {
+            "id": "overview",
+            "label": "Runbooks",
+            "routeSegment": ""
+          },
+          {
+            "id": "drafts",
+            "label": "Entwürfe",
+            "routeSegment": "drafts"
+          },
+          {
+            "id": "templates",
+            "label": "Vorlagen",
+            "routeSegment": "templates"
+          }
+        ]
+      },
+      {
+        "id": "builder",
+        "label": "Bausteine",
+        "items": [
+          {
+            "id": "blocks",
+            "label": "Block-Baukasten",
+            "routeSegment": "blocks"
+          }
+        ]
+      }
+    ]
+  },
+  "entities": [
+    {
+      "kind": "item",
+      "type": "plan",
+      "label": "Event-Runbook",
+      "scopes": ["user", "space"],
+      "modes": ["chip", "card", "embed"],
+      "pickerEnabled": true,
+      "pinnableToHome": true,
+      "quickCreate": {
+        "label": "Neues Runbook erstellen",
+        "routeSegment": "new"
+      }
+    },
+    {
+      "kind": "preset",
+      "type": "next-runbook",
+      "label": "Nächstes Event-Runbook",
+      "description": "Zeigt den nächsten anstehenden Ablaufplan mit Zeitfenster, Treffpunkt und offenen Checkpunkten.",
+      "scopes": ["user", "space"],
+      "modes": ["card", "embed"],
+      "defaultPinned": true,
+      "defaultSpan": "half",
+      "allowedSubjectModes": ["space", "viewer", "pin_creator", "member"],
+      "defaultSubjectMode": "space"
+    }
+  ],
+  "entitySlots": [
+    {
+      "id": "calendar.event.detail.tab",
+      "targetEntityType": "event",
+      "label": "Runbook",
+      "region": "tab",
+      "placement": "tab"
+    },
+    {
+      "id": "calendar.event.card.badges",
+      "targetEntityType": "event",
+      "label": "Runbook-Status",
+      "region": "badge",
+      "placement": "card"
+    },
+    {
+      "id": "calendar.event.detail.header-action",
+      "targetEntityType": "event",
+      "label": "Runbook öffnen",
+      "region": "header-action",
+      "placement": "card"
+    }
+  ],
+  "entityRoutes": [
+    {
+      "entityType": "plan",
+      "routePattern": "/plan/:id"
+    }
+  ]
+}

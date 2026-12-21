@@ -1,0 +1,29 @@
+name: Release SidelineOS-runbook
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build:plugin
+      - run: npm test
+      - run: npm run pack:plugin
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build-release/runbook.tar.gz
+            build-release/runbook.tar.gz.sha256
+            build-release/plugin.json

@@ -1,0 +1,70 @@
+/* SidelineOS-runbook – strikt gescopetes Plugin-CSS (Zero-Leak, Theme Engine 2.0) */
+
+.sl-runbook-scope {
+  color: var(--sl-text);
+  font-family: var(--sl-font-sans, 'DM Sans', system-ui, -apple-system, sans-serif);
+}
+
+.sl-runbook-scope .sl-rb-display {
+  font-family: var(--sl-font-display, 'Plus Jakarta Sans', system-ui, sans-serif);
+  text-wrap: balance;
+}
+
+.sl-runbook-scope .sl-rb-mono {
+  font-family: var(--sl-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-runbook-scope .sl-rb-surface {
+  background-color: var(--sl-surface);
+  border: 1px solid var(--sl-border);
+  border-radius: 0.625rem;
+}
+
+.sl-runbook-scope .sl-rb-surface-muted {
+  background-color: var(--sl-surface-2);
+  border: 1px solid var(--sl-border);
+  border-radius: 0.625rem;
+}
+
+.sl-runbook-scope .sl-rb-accent-neutral {
+  background-color: var(--sl-surface);
+  border-color: var(--sl-border);
+}
+
+.sl-runbook-scope .sl-rb-accent-accent {
+  background-color: color-mix(in srgb, var(--sl-accent) 4%, var(--sl-surface));
+  border-color: color-mix(in srgb, var(--sl-accent) 26%, var(--sl-border));
+}
+
+.sl-runbook-scope .sl-rb-accent-info {
+  background-color: color-mix(in srgb, var(--sl-info, #2563eb) 4%, var(--sl-surface));
+  border-color: color-mix(in srgb, var(--sl-info, #2563eb) 24%, var(--sl-border));
+}
+
+.sl-runbook-scope .sl-rb-accent-success {
+  background-color: color-mix(in srgb, var(--sl-success, #16a34a) 4%, var(--sl-surface));
+  border-color: color-mix(in srgb, var(--sl-success, #16a34a) 24%, var(--sl-border));
+}
+
+.sl-runbook-scope .sl-rb-accent-warning {
+  background-color: color-mix(in srgb, var(--sl-warning, #d97706) 6%, var(--sl-surface));
+  border-color: color-mix(in srgb, var(--sl-warning, #d97706) 32%, var(--sl-border));
+}
+
+.sl-runbook-scope .sl-rb-transition {
+  transition:
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media print {
+  .sl-runbook-scope .sl-rb-no-print {
+    display: none !important;
+  }
+  .sl-runbook-scope .sl-rb-print-highlight {
+    border-width: 1.5px !important;
+  }
+}

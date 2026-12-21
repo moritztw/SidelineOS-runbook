@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+
+const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+
+test('Manifest-Vertrag (SDK v3.0): plugin.json vollständig & regelkonform', async () => {
+  const raw = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8');
+  const manifest = JSON.parse(raw);
+
+  assert.equal(manifest.id, 'runbook');
+  assert.equal(manifest.sdkVersion, '3.0');
+  assert.equal(manifest.minCoreVersion, '0.3.0');
+  assert.equal(manifest.catalogCategory, 'organisation');
+  assert.equal(manifest.navigation.surface, 'app');
+  assert.equal(manifest.navigation.section, 'organisation');
+  assert.equal(manifest.navigation.layout, 'wide');
+  assert.ok(Array.isArray(manifest.navigation.sidebarGroups));
+  assert.ok(manifest.navigation.sidebarGroups.length <= 3, 'Maximal 3 sidebarGroups erlaubt');
+  assert.ok(manifest.permissions.includes('db:plugin-schema'));
+  assert.ok(manifest.permissions.includes('ui:entity-slot'));
+  assert.ok(manifest.permissions.includes('ui:entity-embed'));
+  assert.equal(manifest.entitySlots.length, 3);
+  assert.equal(manifest.entities.length, 2);
+});
+
+test('Build- & CSS-Zero-Leak-Vertrag: dist/client.js, dist/client.css & dist/server.js', async () => {
+  const [clientJs, clientCss, serverJs] = await Promise.all([
+    fs.readFile(path.join(ROOT_DIR, 'dist/client.js'), 'utf8'),
+    fs.readFile(path.join(ROOT_DIR, 'dist/client.css'), 'utf8'),
+    fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8'),
+  ]);
+
+  // 1. Client externalisiert React, Lucide & SDK (kein gebündeltes React)
+  assert.ok(clientJs.includes('from "react"') || clientJs.includes("from 'react'"));
+  assert.ok(clientJs.includes('from "@sidelineos/plugin-sdk"') || clientJs.includes("from '@sidelineos/plugin-sdk'"));
+  assert.equal(clientJs.includes('window.alert('), false);
+  assert.equal(clientJs.includes('window.confirm('), false);
+  assert.equal(clientJs.includes('window.prompt('), false);
+
+  // 2. Server importiert @sidelineos/plugin-sdk niemals zur Laufzeit
+  assert.equal(serverJs.includes('@sidelineos/plugin-sdk'), false);
+  assert.ok(serverJs.includes('backendPlugin'));
+
+  // 3. CSS strikt auf .sl-runbook-scope isoliert, kein globales @import "tailwindcss"
+  assert.equal(clientCss.includes('@import "tailwindcss"'), false);
+  assert.ok(clientCss.includes('.sl-runbook-scope'));
+});
+
+test('Docs-as-Code-Standard: 4 Kapitel + Logo + README + Workflows vorhanden', async () => {
+  const requiredFiles = [
+    'README.md',
+    'LICENSE',
+    'migrations/001_init_plugin_runbook.sql',
+    'docs/01-ueberblick.md',
+    'docs/02-nutzer-dokumentation.md',
+    'docs/03-administration.md',
+    'docs/04-entwicklung.md',
+    'docs/assets/sidelineos-logo.svg',
+    '.github/workflows/release.yml',
+    '.github/workflows/sync-docs.yml',
+  ];
+  for (const rel of requiredFiles) {
+    await assert.doesNotReject(() => fs.access(path.join(ROOT_DIR, rel)), `Fehlende Datei: ${rel}`);
+  }
+});

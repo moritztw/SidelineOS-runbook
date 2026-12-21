@@ -1,0 +1,36 @@
+name: Sync Docs to SidelineOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'plugin.json'
+      - 'package.json'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.DOCS_SYNC_TOKEN != '' }}
+    env:
+      DOC_SLUG: runbook
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout SidelineOS Docs Repo
+        uses: actions/checkout@v4
+        with:
+          repository: moritztw/SidelineOS
+          token: ${{ secrets.DOCS_SYNC_TOKEN }}
+          path: sideline-core
+      - name: Mirror Docs
+        run: |
+          mkdir -p sideline-core/content/$DOC_SLUG/docs
+          cp -r docs/* sideline-core/content/$DOC_SLUG/docs/
+          cp README.md sideline-core/content/$DOC_SLUG/README.md
+          cp plugin.json sideline-core/content/$DOC_SLUG/plugin.json
+          cd sideline-core
+          git config user.name "sidelineos-docs-bot"
+          git config user.email "bot@sidelineos.local"
+          git add content/$DOC_SLUG
+          git diff --cached --quiet || (git commit -m "docs($DOC_SLUG): sync plugin documentation" && git push)
