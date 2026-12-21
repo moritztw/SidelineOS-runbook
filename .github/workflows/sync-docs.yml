@@ -2,35 +2,73 @@ name: Sync Docs to SidelineOS
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - 'docs/**'
       - 'README.md'
       - 'plugin.json'
       - 'package.json'
+      - '.github/workflows/sync-docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  sync:
+  sync-docs:
     runs-on: ubuntu-latest
-    if: ${{ secrets.DOCS_SYNC_TOKEN != '' }}
     env:
       DOC_SLUG: runbook
+      TARGET_REPO: moritztw/SidelineOS
     steps:
-      - uses: actions/checkout@v4
-      - name: Checkout SidelineOS Docs Repo
+      - name: Quell-Repository auschecken
         uses: actions/checkout@v4
         with:
-          repository: moritztw/SidelineOS
-          token: ${{ secrets.DOCS_SYNC_TOKEN }}
-          path: sideline-core
-      - name: Mirror Docs
+          path: source
+
+      - name: Export-Verzeichnis und meta.json erzeugen
         run: |
-          mkdir -p sideline-core/content/$DOC_SLUG/docs
-          cp -r docs/* sideline-core/content/$DOC_SLUG/docs/
-          cp README.md sideline-core/content/$DOC_SLUG/README.md
-          cp plugin.json sideline-core/content/$DOC_SLUG/plugin.json
-          cd sideline-core
+          mkdir -p export/docs
+          cp source/README.md export/README.md
+          cp -R source/docs/. export/docs/
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("source/plugin.json", "utf8"));
+            const meta = {
+              slug: process.env.DOC_SLUG,
+              pluginId: manifest.id,
+              name: manifest.name,
+              version: manifest.version,
+              sdkVersion: manifest.sdkVersion || "3.0",
+              catalogCategory: manifest.catalogCategory || "organisation",
+              repository: process.env.GITHUB_REPOSITORY,
+              syncedAt: new Date().toISOString()
+            };
+            fs.writeFileSync("export/meta.json", JSON.stringify(meta, null, 2) + "\n");
+          '
+
+      - name: Ziel-Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          token: ${{ secrets.DOCS_SYNC_TOKEN }}
+          path: target
+
+      - name: Dokumentation per rsync spiegeln
+        run: |
+          mkdir -p "target/content/${DOC_SLUG}"
+          rsync -a --delete export/ "target/content/${DOC_SLUG}/"
+
+      - name: Änderungen committen und pushen
+        working-directory: target
+        run: |
           git config user.name "sidelineos-docs-bot"
           git config user.email "bot@sidelineos.local"
-          git add content/$DOC_SLUG
-          git diff --cached --quiet || (git commit -m "docs($DOC_SLUG): sync plugin documentation" && git push)
+          git add "content/${DOC_SLUG}"
+          if git diff --staged --quiet; then
+            echo "Keine Dokumentations-Änderungen vorhanden."
+            exit 0
+          fi
+          git commit -m "docs(${DOC_SLUG}): Dokumentation aus ${GITHUB_REPOSITORY} synchronisiert"
+          git push origin HEAD:main
