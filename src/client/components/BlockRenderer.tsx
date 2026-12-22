@@ -362,6 +362,63 @@ function RuleEditorPopover({
   );
 }
 
+export function GovernanceFooter({
+  rules,
+  memberNamesByUuid,
+  showLabels = false,
+  canEditRules = false,
+  editingRules = false,
+  onToggleEditRules,
+}: {
+  rules: BlockRuleSet;
+  memberNamesByUuid: Record<string, string>;
+  showLabels?: boolean;
+  canEditRules?: boolean;
+  editingRules?: boolean;
+  onToggleEditRules?: () => void;
+}) {
+  const visibleSummary = formatRuleTargetSummary(rules.visibleFor, memberNamesByUuid);
+  const responsibleSummary = formatRuleTargetSummary(rules.responsibleFor, memberNamesByUuid);
+  const editableSummary = formatRuleTargetSummary(rules.editableBy, memberNamesByUuid);
+  const hasExplicitResponsible = responsibleSummary !== '—';
+
+  return (
+    <div className="pt-2.5 border-t border-sl-border/70 flex flex-wrap items-center justify-between gap-2 text-xs text-sl-muted">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="inline-flex items-center gap-1" title={`Sichtbar für: ${visibleSummary}`}>
+          <Eye className="w-3.5 h-3.5 shrink-0 text-sl-muted" />
+          {showLabels && <span className="text-sl-muted">Sichtbar:</span>}
+          <span className="text-sl-text">{visibleSummary}</span>
+        </span>
+        <span className="inline-flex items-center gap-1" title={`Verantwortlich: ${responsibleSummary}`}>
+          <User className={`w-3.5 h-3.5 shrink-0 ${hasExplicitResponsible ? 'text-sl-accent' : 'text-sl-muted'}`} />
+          {showLabels && <span className="text-sl-muted">Verantwortlich:</span>}
+          <span className={hasExplicitResponsible ? 'text-sl-heading font-medium' : 'text-sl-text'}>
+            {responsibleSummary}
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1" title={`Schreibrecht: ${editableSummary}`}>
+          <Pencil className="w-3.5 h-3.5 shrink-0 text-sl-muted" />
+          {showLabels && <span className="text-sl-muted">Schreibrecht:</span>}
+          <span className="text-sl-text">{editableSummary}</span>
+        </span>
+      </div>
+
+      {canEditRules && onToggleEditRules && (
+        <button
+          type="button"
+          onClick={onToggleEditRules}
+          className="text-xs font-medium text-sl-muted hover:text-sl-heading whitespace-nowrap shrink-0 sl-rb-no-print"
+        >
+          {editingRules ? 'Schließen' : 'Regeln'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+export { RuleEditorPopover };
+
 export interface BlockContentCardProps {
   ctx: PluginLaufzeitKontext;
   definition: BlockDefinition;
@@ -376,6 +433,8 @@ export interface BlockContentCardProps {
   availableTrackLabels: string[];
   memberNamesByUuid: Record<string, string>;
   compact?: boolean;
+  embedded?: boolean;
+  showGovernanceLabels?: boolean;
   headerExtra?: ReactNode;
   onChangeTitle?: (title: string) => void;
   onChangePayload: (payload: BlockPayload) => void;
@@ -400,6 +459,8 @@ export function BlockContentCard({
   availableTrackLabels,
   memberNamesByUuid,
   compact = false,
+  embedded = false,
+  showGovernanceLabels = false,
   headerExtra,
   onChangeTitle,
   onChangePayload,
@@ -415,7 +476,7 @@ export function BlockContentCard({
   const [newMetaValue, setNewMetaValue] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const accentClass = `sl-rb-accent-${definition.visual.accent}`;
+  const accentClass = embedded ? '' : `sl-rb-accent-${definition.visual.accent}`;
   const printHighlight = definition.visual.highlightOnPrint ? 'sl-rb-print-highlight' : '';
 
   const hasField = (kind: 'richtext' | 'checklist' | 'table' | 'meta') =>
@@ -500,9 +561,13 @@ export function BlockContentCard({
 
   return (
     <div
-      className={`rounded-lg border ${accentClass} ${printHighlight} ${
-        compact ? 'p-3.5' : 'p-4'
-      } flex flex-col gap-3 sl-rb-transition`}
+      className={
+        embedded
+          ? `${printHighlight} flex flex-col gap-2.5 flex-1 justify-between`
+          : `rounded-lg border ${accentClass} ${printHighlight} ${
+              compact ? 'p-3.5' : 'p-4'
+            } flex flex-col gap-2.5 justify-between sl-rb-transition`
+      }
     >
       {/* Block-Kopfzeile */}
       <div className="flex items-start justify-between gap-3">
@@ -870,35 +935,15 @@ export function BlockContentCard({
         )}
       </div>
 
-      {/* 3-Regeln-Fußzeile (saubere ungerahmte Inline-Metadaten mit · Trennern) */}
-      <div className="pt-2.5 border-t border-sl-border/70 flex flex-wrap items-center justify-between gap-2 text-xs text-sl-muted">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <span className="inline-flex items-center gap-1" title="Sichtbar für">
-            <Eye className="w-3 h-3 shrink-0" />
-            <span>{formatRuleTargetSummary(rules.visibleFor, memberNamesByUuid)}</span>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="inline-flex items-center gap-1" title="Verantwortlich für">
-            <User className="w-3 h-3 shrink-0" />
-            <span>{formatRuleTargetSummary(rules.responsibleFor, memberNamesByUuid)}</span>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="inline-flex items-center gap-1" title="Schreibrecht für">
-            <Pencil className="w-3 h-3 shrink-0" />
-            <span>{formatRuleTargetSummary(rules.editableBy, memberNamesByUuid)}</span>
-          </span>
-        </div>
-
-        {canEditRules && onChangeRules && (
-          <button
-            type="button"
-            onClick={() => setEditingRules((v) => !v)}
-            className="text-xs font-medium text-sl-muted hover:text-sl-heading whitespace-nowrap shrink-0 sl-rb-no-print"
-          >
-            {editingRules ? 'Schließen' : 'Regeln bearbeiten'}
-          </button>
-        )}
-      </div>
+      {/* 3-Regeln-Fußzeile (saubere ungerahmte Inline-Metadaten wie im Mockup) */}
+      <GovernanceFooter
+        rules={rules}
+        memberNamesByUuid={memberNamesByUuid}
+        showLabels={showGovernanceLabels}
+        canEditRules={Boolean(canEditRules && onChangeRules)}
+        editingRules={editingRules}
+        onToggleEditRules={() => setEditingRules((v) => !v)}
+      />
 
       {editingRules && onChangeRules && (
         <RuleEditorPopover

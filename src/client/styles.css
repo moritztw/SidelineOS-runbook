@@ -60,8 +60,18 @@
     opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.sl-runbook-scope .sl-rb-print-only {
+  display: none;
+}
+
 @media print {
   .sl-runbook-scope .sl-rb-no-print {
+    display: none !important;
+  }
+  .sl-runbook-scope .sl-rb-print-only {
+    display: block !important;
+  }
+  .sl-runbook-scope.sl-rb-has-custom-print .sl-rb-screen-editor {
     display: none !important;
   }
   .sl-runbook-scope .sl-rb-print-highlight {

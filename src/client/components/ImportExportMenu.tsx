@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   Download,
   ExternalLink,
   FileDown,
   FileJson,
   FileText,
+  Layers,
   Package,
   Printer,
   Share2,
@@ -15,9 +17,13 @@ import {
 import type { PluginLaufzeitKontext, ResourceGrantRecord } from '@sidelineos/plugin-sdk';
 import {
   buildBlockExportEnvelope,
+  buildHierarchyExportEnvelope,
+  buildHierarchyPdfmeInputs,
   buildPackExportEnvelope,
-  buildPdfmeInputs,
   buildRunbookExportEnvelope,
+  collectSelectedDescendants,
+  describeExportSelection,
+  exportHierarchyToMarkdown,
   exportRunbookToMarkdown,
   listRegisteredRunbookExportProviders,
   parseImportJson,
@@ -26,6 +32,9 @@ import {
 } from '../../domain/importExport';
 import type {
   BlockDefinition,
+  ExportLevelPreset,
+  ExportLevelSelection,
+  RunbookHierarchyNode,
   RunbookPdfmeProfile,
   RunbookRecord,
 } from '../../domain/types';
@@ -39,13 +48,36 @@ interface ImportExportMenuProps {
   allRunbooks: RunbookRecord[];
   customBlockDefs: BlockDefinition[];
   availableTags: string[];
+  externalConfiguratorOpen?: boolean;
+  onCloseExternalConfigurator?: () => void;
+  onPreparePrintTree?: (
+    payload: { tree: RunbookHierarchyNode; selection: ExportLevelSelection } | null
+  ) => void;
   onImported: () => Promise<void>;
   onNotice: (msg: string) => void;
 }
 
+function collectAllDescendantIds(node: RunbookHierarchyNode): string[] {
+  const ids: string[] = [];
+  for (const child of node.children) {
+    ids.push(child.runbook.id);
+    ids.push(...collectAllDescendantIds(child));
+  }
+  return ids;
+}
+
+function flattenHierarchyDescendants(node: RunbookHierarchyNode): RunbookHierarchyNode[] {
+  const list: RunbookHierarchyNode[] = [];
+  for (const child of node.children) {
+    list.push(child);
+    list.push(...flattenHierarchyDescendants(child));
+  }
+  return list;
+}
+
 /**
- * Einheitliches Import / Export-Menü über alle Ansichten hinweg (analog SidelineOS-playbook):
- * Nicht verfügbare Aktionen bleiben sichtbar, sind jedoch klar deaktiviert mit Hinweis.
+ * Einheitliches Import / Export-Menü inkl. mehrstufigem Ebenen-Konfigurator für
+ * Browser-Druck, pdfme, Markdown und JSON.
  */
 export function ImportExportMenu({
   ctx,
@@ -54,12 +86,15 @@ export function ImportExportMenu({
   allRunbooks,
   customBlockDefs,
   availableTags,
+  externalConfiguratorOpen = false,
+  onCloseExternalConfigurator,
+  onPreparePrintTree,
   onImported,
   onNotice,
 }: ImportExportMenuProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
 
   // Import state
@@ -69,20 +104,31 @@ export function ImportExportMenu({
   const [conflictMode, setConflictMode] = useState<'create' | 'update'>('create');
   const [importing, setImporting] = useState(false);
 
-  // PDFme state
+  // Ebenen-Export & PDFme state
+  const [hierarchyTree, setHierarchyTree] = useState<RunbookHierarchyNode | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [levelPreset, setLevelPreset] = useState<ExportLevelPreset>('all');
+  const [customSelectedIds, setCustomSelectedIds] = useState<string[]>([]);
   const [pdfProfile, setPdfProfile] = useState<RunbookPdfmeProfile>('master');
   const [pdfGroupTag, setPdfGroupTag] = useState(availableTags[0] ?? 'Offense');
   const [pdfTemplates, setPdfTemplates] = useState<PdfmeTemplateInfo[]>([]);
   const [pdfAvailable, setPdfAvailable] = useState<boolean>(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [pdfBusy, setPdfBusy] = useState(false);
-  const [pdfStatus, setPdfStatus] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
 
   // Grants state
   const [grants, setGrants] = useState<ResourceGrantRecord[]>([]);
   const [grantSpaceId, setGrantSpaceId] = useState('');
 
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const isConfiguratorOpen = exportModalOpen || externalConfiguratorOpen;
+
+  const closeConfigurator = () => {
+    setExportModalOpen(false);
+    onCloseExternalConfigurator?.();
+  };
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -95,14 +141,45 @@ export function ImportExportMenu({
   }, []);
 
   useEffect(() => {
-    if (!pdfModalOpen) return;
-    setPdfStatus(null);
-    void pdfmeApi.listTemplates(ctx).then((res) => {
-      setPdfAvailable(res.available);
-      setPdfTemplates(res.templates);
-      if (res.templates[0]) setSelectedTemplateId(res.templates[0].id);
+    if (!isConfiguratorOpen || !activeRunbook) return;
+    let cancelled = false;
+    setExportStatus(null);
+    setTreeLoading(true);
+
+    void Promise.all([
+      runbookApi.getRunbookTree(ctx, activeRunbook.id).catch(() => null),
+      pdfmeApi.listTemplates(ctx).catch(() => ({ available: false, templates: [] })),
+    ]).then(([treeRes, pdfRes]) => {
+      if (cancelled) return;
+      if (treeRes?.tree) {
+        setHierarchyTree(treeRes.tree);
+        const allIds = collectAllDescendantIds(treeRes.tree);
+        setCustomSelectedIds(allIds);
+      } else {
+        setHierarchyTree({
+          runbook: activeRunbook,
+          depth: 0,
+          parentSlotId: null,
+          parentSlotTitle: null,
+          linkMode: null,
+          inheritedStartTime: activeRunbook.startTime,
+          budgetMinutes: null,
+          plannedMinutes: 0,
+          overBudgetMinutes: 0,
+          children: [],
+        });
+        setCustomSelectedIds([]);
+      }
+      setPdfAvailable(pdfRes.available);
+      setPdfTemplates(pdfRes.templates);
+      if (pdfRes.templates[0]) setSelectedTemplateId(pdfRes.templates[0].id);
+      setTreeLoading(false);
     });
-  }, [pdfModalOpen, ctx]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isConfiguratorOpen, activeRunbook, ctx]);
 
   useEffect(() => {
     if (!shareModalOpen || !activeRunbook) return;
@@ -116,9 +193,24 @@ export function ImportExportMenu({
     activeRunbook ? 'runbook' : activeBlockDef ? 'block' : 'pack'
   );
 
-  const handleExportRunbookJson = () => {
+  const currentSelection: ExportLevelSelection = {
+    preset: levelPreset,
+    includedRunbookIds: customSelectedIds,
+  };
+
+  const toggleCustomNode = (id: string) => {
+    setLevelPreset('custom');
+    setCustomSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleExportRunbookJson = (useTree = false) => {
     if (!activeRunbook) return;
-    const env = buildRunbookExportEnvelope(activeRunbook, customBlockDefs);
+    const env =
+      useTree && hierarchyTree
+        ? buildHierarchyExportEnvelope(hierarchyTree, customBlockDefs, currentSelection)
+        : buildRunbookExportEnvelope(activeRunbook, customBlockDefs);
     triggerTextDownload(
       `${slugifyFilename(activeRunbook.title)}.runbook.json`,
       JSON.stringify(env, null, 2)
@@ -127,9 +219,12 @@ export function ImportExportMenu({
     onNotice(`„${activeRunbook.title}“ als .runbook.json exportiert.`);
   };
 
-  const handleExportRunbookMarkdown = () => {
+  const handleExportRunbookMarkdown = (useTree = false) => {
     if (!activeRunbook) return;
-    const md = exportRunbookToMarkdown(activeRunbook);
+    const md =
+      useTree && hierarchyTree
+        ? exportHierarchyToMarkdown(hierarchyTree, currentSelection)
+        : exportRunbookToMarkdown(activeRunbook);
     triggerTextDownload(
       `${slugifyFilename(activeRunbook.title)}.runbook.md`,
       md,
@@ -137,6 +232,18 @@ export function ImportExportMenu({
     );
     setMenuOpen(false);
     onNotice(`„${activeRunbook.title}“ als Markdown exportiert.`);
+  };
+
+  const handleHierarchyPrint = () => {
+    if (!hierarchyTree) {
+      window.print();
+      return;
+    }
+    onPreparePrintTree?.({ tree: hierarchyTree, selection: currentSelection });
+    closeConfigurator();
+    setTimeout(() => {
+      window.print();
+    }, 80);
   };
 
   const handleExportBlockJson = () => {
@@ -210,12 +317,12 @@ export function ImportExportMenu({
   };
 
   const handlePdfAction = async (mode: 'direct' | 'handoff') => {
-    if (!activeRunbook || !selectedTemplateId) return;
+    if (!activeRunbook || !selectedTemplateId || !hierarchyTree) return;
     setPdfBusy(true);
-    setPdfStatus(null);
+    setExportStatus(null);
     try {
       const inputs = [
-        buildPdfmeInputs(activeRunbook, pdfProfile, {
+        buildHierarchyPdfmeInputs(hierarchyTree, pdfProfile, currentSelection, {
           spaceName: ctx.space?.name ?? 'Mein Bereich',
           groupTag: pdfProfile === 'group' ? pdfGroupTag : undefined,
         }),
@@ -224,7 +331,7 @@ export function ImportExportMenu({
       if (mode === 'direct') {
         const res = await pdfmeApi.renderDirectPdf(ctx, selectedTemplateId, fileName, inputs);
         if (!res.ok) {
-          setPdfStatus(res.message ?? 'PDF-Erstellung fehlgeschlagen.');
+          setExportStatus(res.message ?? 'PDF-Erstellung fehlgeschlagen.');
         } else if (res.blobUrl) {
           const a = document.createElement('a');
           a.href = res.blobUrl;
@@ -232,16 +339,16 @@ export function ImportExportMenu({
           document.body.appendChild(a);
           a.click();
           a.remove();
-          setPdfStatus(`Direkt-PDF „${fileName}.pdf“ heruntergeladen.`);
+          setExportStatus(`Direkt-PDF „${fileName}.pdf“ heruntergeladen.`);
         } else {
-          setPdfStatus(res.message ?? `Direkt-PDF „${fileName}.pdf“ erstellt.`);
+          setExportStatus(res.message ?? `Direkt-PDF „${fileName}.pdf“ erstellt.`);
         }
       } else {
         const res = await pdfmeApi.createHandoff(ctx, selectedTemplateId, fileName, inputs);
         if (!res.ok) {
-          setPdfStatus(res.message ?? 'Handoff fehlgeschlagen.');
+          setExportStatus(res.message ?? 'Handoff fehlgeschlagen.');
         } else {
-          setPdfStatus(
+          setExportStatus(
             res.message ??
               `Handoff erstellt (${res.handoffId ?? 'aktiv'}) · Ziel: ${res.redirectPath ?? 'pdfme'}`
           );
@@ -266,6 +373,11 @@ export function ImportExportMenu({
     setGrants((prev) => prev.filter((g) => g.granteePrincipal !== grantee));
   };
 
+  const allDescendants = hierarchyTree ? flattenHierarchyDescendants(hierarchyTree) : [];
+  const selectedDescendants = hierarchyTree
+    ? collectSelectedDescendants(hierarchyTree, currentSelection)
+    : [];
+
   return (
     <>
       <div className="relative sl-rb-no-print" ref={menuRef}>
@@ -280,61 +392,46 @@ export function ImportExportMenu({
         </button>
 
         {menuOpen && (
-          <div className="absolute right-0 mt-1.5 w-72 rounded-lg border border-sl-border bg-sl-surface shadow-lg py-1.5 z-40 text-xs">
+          <div className="absolute right-0 mt-1.5 w-76 rounded-lg border border-sl-border bg-sl-surface shadow-lg py-1.5 z-40 text-xs">
             <div className="px-3 py-1 text-[11px] font-semibold text-sl-muted">
-              Export &amp; Drucken
+              Drucken &amp; Export
             </div>
             <button
               type="button"
               disabled={!activeRunbook}
               onClick={() => {
                 setMenuOpen(false);
-                setPdfModalOpen(true);
+                setExportModalOpen(true);
               }}
               className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-sl-surface-2 disabled:opacity-45 disabled:hover:bg-transparent"
             >
-              <span className="inline-flex items-center gap-2 text-sl-heading">
-                <FileDown className="w-3.5 h-3.5 text-sl-muted" />
-                PDF-Export (pdfme)
+              <span className="inline-flex items-center gap-2 text-sl-heading font-medium">
+                <Layers className="w-3.5 h-3.5 text-sl-accent" />
+                Drucken &amp; Ebenen-Export (PDF / Druck / MD)
               </span>
               {!activeRunbook && <span className="text-[10px] text-sl-muted">Plan wählen</span>}
             </button>
             <button
               type="button"
               disabled={!activeRunbook}
-              onClick={() => {
-                setMenuOpen(false);
-                window.print();
-              }}
-              className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-sl-surface-2 disabled:opacity-45 disabled:hover:bg-transparent"
-            >
-              <span className="inline-flex items-center gap-2 text-sl-heading">
-                <Printer className="w-3.5 h-3.5 text-sl-muted" />
-                Browser-Druckansicht
-              </span>
-              {!activeRunbook && <span className="text-[10px] text-sl-muted">Plan wählen</span>}
-            </button>
-            <button
-              type="button"
-              disabled={!activeRunbook}
-              onClick={handleExportRunbookJson}
+              onClick={() => handleExportRunbookJson(false)}
               className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-sl-surface-2 disabled:opacity-45 disabled:hover:bg-transparent"
             >
               <span className="inline-flex items-center gap-2 text-sl-heading">
                 <FileJson className="w-3.5 h-3.5 text-sl-muted" />
-                Runbook (.runbook.json)
+                Aktuelle Ebene (.runbook.json)
               </span>
               {!activeRunbook && <span className="text-[10px] text-sl-muted">Plan wählen</span>}
             </button>
             <button
               type="button"
               disabled={!activeRunbook}
-              onClick={handleExportRunbookMarkdown}
+              onClick={() => handleExportRunbookMarkdown(false)}
               className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-sl-surface-2 disabled:opacity-45 disabled:hover:bg-transparent"
             >
               <span className="inline-flex items-center gap-2 text-sl-heading">
                 <FileText className="w-3.5 h-3.5 text-sl-muted" />
-                Ablaufplan (.runbook.md)
+                Aktuelle Ebene (.runbook.md)
               </span>
               {!activeRunbook && <span className="text-[10px] text-sl-muted">Plan wählen</span>}
             </button>
@@ -444,7 +541,7 @@ export function ImportExportMenu({
 
       {/* Modal 1: JSON-Import */}
       {importModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 sl-rb-no-print">
           <div className="w-full max-w-xl rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-sl-border">
               <h3 className="sl-rb-display text-base font-semibold text-sl-heading">
@@ -556,31 +653,146 @@ export function ImportExportMenu({
         </div>
       )}
 
-      {/* Modal 2: pdfme Export (Master-Plan, Gruppen-/Spieler-Plan, Aushang) */}
-      {pdfModalOpen && activeRunbook && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-xl rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
+      {/* Modal 2: Ebenen-gesteuerter Druck- & Export-Konfigurator */}
+      {isConfiguratorOpen && activeRunbook && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 sl-rb-no-print">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-sl-border">
               <div>
                 <h3 className="sl-rb-display text-base font-semibold text-sl-heading">
-                  Als PDF exportieren (SidelineOS pdfme)
+                  Drucken &amp; Ebenen-Export · {activeRunbook.title}
                 </h3>
                 <p className="text-xs text-sl-muted">
-                  Wähle Perspektive und Vorlage — Direkt-PDF oder Nachbearbeitung im pdfme-Editor.
+                  Steuere genau, welche Ebenen und Unter-Runbooks gedruckt oder exportiert werden.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setPdfModalOpen(false)}
+                onClick={closeConfigurator}
                 className="p-1 text-sl-muted hover:text-sl-heading"
+                aria-label="Schließen"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
-              <div className="space-y-1.5">
-                <label className="font-medium text-sl-heading block">Ansichtsprofil</label>
+            <div className="p-5 space-y-5 text-xs overflow-y-auto">
+              {/* Schritt 1: Ebenen-Auswahl */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-semibold text-sl-heading">
+                    1. Ebenen &amp; Unter-Runbooks wählen
+                  </label>
+                  {hierarchyTree && (
+                    <span className="text-[11px] text-sl-muted">
+                      Aktiv: <strong className="text-sl-heading">{describeExportSelection(hierarchyTree, currentSelection)}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      { id: 'overview', title: 'Nur Übersicht', desc: 'Ebene 0 kompakt' },
+                      { id: 'depth1', title: 'Ebene 0 + 1', desc: 'Hauptplan + Gruppen' },
+                      { id: 'all', title: 'Alle Ebenen', desc: 'Kompletter Baum' },
+                      { id: 'custom', title: 'Individuell', desc: 'Einzeln anwählen' },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setLevelPreset(p.id)}
+                      className={`p-2.5 rounded-lg border text-left sl-rb-transition ${
+                        levelPreset === p.id
+                          ? 'border-sl-accent bg-sl-surface-2'
+                          : 'border-sl-border bg-sl-canvas hover:border-sl-heading'
+                      }`}
+                    >
+                      <div className="font-semibold text-sl-heading">{p.title}</div>
+                      <div className="text-[11px] text-sl-muted mt-0.5">{p.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                {treeLoading ? (
+                  <div className="p-3 rounded-md border border-sl-border bg-sl-surface-2 text-sl-muted">
+                    Lade Unter-Runbook-Struktur …
+                  </div>
+                ) : allDescendants.length === 0 ? (
+                  <div className="p-3 rounded-md border border-dashed border-sl-border text-sl-muted">
+                    Dieses Runbook enthält aktuell keine verknüpften Unter-Runbooks (Ebene 0).
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-sl-border bg-sl-canvas p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-sl-muted">
+                      <span>Enthaltene Unter-Runbooks ({allDescendants.length})</span>
+                      <span>
+                        {selectedDescendants.length} von {allDescendants.length} im Export enthalten
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                      {allDescendants.map((node) => {
+                        const checked =
+                          levelPreset === 'all'
+                            ? true
+                            : levelPreset === 'overview'
+                              ? false
+                              : levelPreset === 'depth1'
+                                ? node.depth <= 1
+                                : customSelectedIds.includes(node.runbook.id);
+
+                        return (
+                          <label
+                            key={node.runbook.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-sl-border/80 bg-sl-surface cursor-pointer hover:border-sl-accent"
+                            style={{ marginLeft: `${(node.depth - 1) * 16}px` }}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleCustomNode(node.runbook.id)}
+                                className="rounded border-sl-border"
+                              />
+                              <span className="sl-rb-mono text-[10px] text-sl-accent font-semibold shrink-0">
+                                E{node.depth}
+                              </span>
+                              <span className="font-medium text-sl-heading truncate">
+                                {node.runbook.title}
+                              </span>
+                              {node.parentSlotTitle && (
+                                <span className="text-[11px] text-sl-muted truncate hidden sm:inline">
+                                  ({node.parentSlotTitle})
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0 sl-rb-mono text-[11px] text-sl-muted">
+                              <span>{node.runbook.slots.length} Slots</span>
+                              <span>·</span>
+                              <span>{node.plannedMinutes} Min</span>
+                              {node.overBudgetMinutes > 0 && (
+                                <span
+                                  className="text-amber-600 inline-flex items-center gap-0.5"
+                                  title="Zeitbudget überschritten"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />+{node.overBudgetMinutes}
+                                </span>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Schritt 2: Ansichtsprofil & pdfme */}
+              <div className="space-y-2.5 pt-3 border-t border-sl-border">
+                <label className="font-semibold text-sl-heading block">
+                  2. Ansichtsprofil (für pdfme PDF-Export)
+                </label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {(
                     [
@@ -593,7 +805,7 @@ export function ImportExportMenu({
                       key={p.id}
                       type="button"
                       onClick={() => setPdfProfile(p.id)}
-                      className={`p-3 rounded-lg border text-left sl-rb-transition ${
+                      className={`p-2.5 rounded-lg border text-left sl-rb-transition ${
                         pdfProfile === p.id
                           ? 'border-sl-accent bg-sl-surface-2'
                           : 'border-sl-border bg-sl-canvas hover:border-sl-heading'
@@ -604,88 +816,106 @@ export function ImportExportMenu({
                     </button>
                   ))}
                 </div>
+
+                {pdfProfile === 'group' && (
+                  <div className="space-y-1">
+                    <label className="font-medium text-sl-heading block">Zielgruppe</label>
+                    <select
+                      value={pdfGroupTag}
+                      onChange={(e) => setPdfGroupTag(e.target.value)}
+                      className="w-full px-3 py-2 rounded-md border border-sl-border bg-sl-canvas text-sl-text"
+                    >
+                      {availableTags.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {pdfAvailable && pdfTemplates.length > 0 ? (
+                  <div className="space-y-1">
+                    <label className="font-medium text-sl-heading block">
+                      PDF-Vorlage (`module=runbook`)
+                    </label>
+                    <select
+                      value={selectedTemplateId}
+                      onChange={(e) => setSelectedTemplateId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-md border border-sl-border bg-sl-canvas text-sl-text"
+                    >
+                      {pdfTemplates.map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.name} ({tpl.scopeType === 'space' ? 'Bereich' : 'Persönlich'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="p-2.5 rounded-md border border-sl-border bg-sl-surface-2 text-sl-muted">
+                    Kein aktives <strong>pdfme</strong>-Template für <span className="sl-rb-mono">runbook</span> gefunden.
+                    Browser-Druck, Markdown und JSON stehen direkt mit deiner Ebenen-Auswahl bereit.
+                  </div>
+                )}
               </div>
 
-              {pdfProfile === 'group' && (
-                <div className="space-y-1.5">
-                  <label className="font-medium text-sl-heading block">Zielgruppe</label>
-                  <select
-                    value={pdfGroupTag}
-                    onChange={(e) => setPdfGroupTag(e.target.value)}
-                    className="w-full px-3 py-2 rounded-md border border-sl-border bg-sl-canvas text-sl-text"
-                  >
-                    {availableTags.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {pdfAvailable && pdfTemplates.length > 0 ? (
-                <div className="space-y-1.5">
-                  <label className="font-medium text-sl-heading block">
-                    PDF-Vorlage (`module=runbook`)
-                  </label>
-                  <select
-                    value={selectedTemplateId}
-                    onChange={(e) => setSelectedTemplateId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-md border border-sl-border bg-sl-canvas text-sl-text"
-                  >
-                    {pdfTemplates.map((tpl) => (
-                      <option key={tpl.id} value={tpl.id}>
-                        {tpl.name} ({tpl.scopeType === 'space' ? 'Bereich' : 'Persönlich'})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <div className="p-3 rounded-md border border-sl-border bg-sl-surface-2 text-sl-muted">
-                  Das Modul <strong>pdfme</strong> stellt aktuell keine Vorlage mit Modul-Tag{' '}
-                  <span className="sl-rb-mono">runbook</span> bereit. Du kannst stattdessen direkt
-                  die Browser-Druckansicht nutzen.
-                </div>
-              )}
-
-              {pdfStatus && (
+              {exportStatus && (
                 <div className="p-3 rounded-md border border-sl-border bg-sl-surface-2 text-sl-heading">
-                  {pdfStatus}
+                  {exportStatus}
                 </div>
               )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-sl-border bg-sl-surface-2/50">
-              <button
-                type="button"
-                onClick={() => {
-                  setPdfModalOpen(false);
-                  window.print();
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:bg-sl-canvas"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                Druckansicht
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={treeLoading}
+                  onClick={handleHierarchyPrint}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:border-sl-accent whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Druckansicht
+                </button>
+                <button
+                  type="button"
+                  disabled={treeLoading}
+                  onClick={() => handleExportRunbookMarkdown(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:border-sl-accent whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Markdown
+                </button>
+                <button
+                  type="button"
+                  disabled={treeLoading}
+                  onClick={() => handleExportRunbookJson(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:border-sl-accent whitespace-nowrap shrink-0"
+                >
+                  <FileJson className="w-3.5 h-3.5" />
+                  JSON
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 {pdfAvailable && pdfTemplates.length > 0 && (
                   <>
                     <button
                       type="button"
-                      disabled={pdfBusy}
+                      disabled={pdfBusy || treeLoading}
                       onClick={() => void handlePdfAction('handoff')}
                       className="px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:bg-sl-canvas disabled:opacity-45 whitespace-nowrap shrink-0"
                     >
-                      In pdfme nachbearbeiten
+                      In pdfme öffnen
                     </button>
                     <button
                       type="button"
-                      disabled={pdfBusy}
+                      disabled={pdfBusy || treeLoading}
                       onClick={() => void handlePdfAction('direct')}
-                      className="px-4 py-1.5 text-xs font-medium rounded-md bg-sl-accent text-white hover:opacity-90 disabled:opacity-45 whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-sl-accent text-white hover:opacity-90 disabled:opacity-45 whitespace-nowrap shrink-0"
                     >
-                      {pdfBusy ? 'Erzeugt PDF …' : 'Direkt-PDF erstellen'}
+                      <FileDown className="w-3.5 h-3.5" />
+                      {pdfBusy ? 'Erzeugt PDF …' : 'Direkt-PDF'}
                     </button>
                   </>
                 )}
@@ -697,7 +927,7 @@ export function ImportExportMenu({
 
       {/* Modal 3: Principal-Freigaben (`ctx.grants`) */}
       {shareModalOpen && activeRunbook && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 sl-rb-no-print">
           <div className="w-full max-w-md rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-sl-border">
               <h3 className="sl-rb-display text-base font-semibold text-sl-heading">

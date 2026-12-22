@@ -22,6 +22,19 @@ interface StoredRunbookRow {
   created_by: string;
   created_at: string;
   updated_at: string;
+  parent_runbook_id: string | null;
+  parent_slot_id: string | null;
+  delegated_to_user_uuid: string | null;
+}
+
+interface StoredRunbookLinkRow {
+  id: string;
+  parent_runbook_id: string;
+  parent_slot_id: string;
+  child_runbook_id: string;
+  link_mode: 'instance' | 'linked_draft';
+  created_by: string;
+  created_at: string;
 }
 
 interface StoredBlockDefRow {
@@ -64,6 +77,9 @@ function toStoredRunbookRow(rb: RunbookRecord): StoredRunbookRow {
     created_by: rb.createdBy,
     created_at: rb.createdAt,
     updated_at: rb.updatedAt,
+    parent_runbook_id: rb.parentRunbookId ?? null,
+    parent_slot_id: rb.parentSlotId ?? null,
+    delegated_to_user_uuid: rb.delegatedToUserUuid ?? null,
   };
 }
 
@@ -88,7 +104,11 @@ function toStoredBlockDefRow(def: BlockDefinition): StoredBlockDefRow {
   };
 }
 
-function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlockDefRow[] } {
+function buildSeedData(): {
+  runbooks: StoredRunbookRow[];
+  blockDefs: StoredBlockDefRow[];
+  links: StoredRunbookLinkRow[];
+} {
   const now = new Date().toISOString();
 
   // 1. Eigener Custom-Baustein im Block-Baukasten
@@ -291,6 +311,12 @@ function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlock
             displayMode: 'chip',
           },
         ],
+        subRunbook: {
+          runbookId: 'rb_sub_offense_indy',
+          mode: 'instance',
+          delegatedToUserUuid: 'user-oc',
+          titleSnapshot: 'Offense Indy · QB/WR Detailplan',
+        },
       },
       {
         id: 'slot_off_2',
@@ -876,6 +902,101 @@ function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlock
     updatedAt: now,
   };
 
+  // 9. Delegiertes Sub-Runbook (Ebene 1) für Coach Klein (user-oc) im Dienstagstraining W12
+  const subOffId = 'rb_sub_offense_indy';
+  const subOff: RunbookRecord = {
+    id: subOffId,
+    uri: buildRunbookUri(subOffId),
+    scopeType: 'user',
+    scopeId: 'user-oc',
+    kind: 'draft',
+    status: 'draft',
+    title: 'Offense Indy · QB/WR Detailplan',
+    subtitle: 'Delegierter Teilbereich aus Dienstagstraining · Woche 12',
+    templateCategory: 'Training',
+    eventUri: null,
+    eventSnapshot: null,
+    startTime: '18:45',
+    endTime: '18:55',
+    metaBlocks: [
+      {
+        id: 'meta_sub_off_1',
+        runbookId: subOffId,
+        blockTypeSlug: 'focus_scouting',
+        title: 'Coaching-Keys QB/WR',
+        sortOrder: 0,
+        payload: {
+          richtext: 'Schneller 3-Step-Drop, saubere Inside-Releases gegen Press-Coverage.',
+          metaEntries: [{ key: 'Stationen', value: '2 Parallel-Drills' }],
+        },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    sections: [
+      { id: 'sec_sub_off_1', runbookId: subOffId, title: 'Indy-Ablauf', layout: 'full', sortOrder: 0, tracks: [] },
+    ],
+    slots: [
+      {
+        id: 'slot_sub_off_1',
+        runbookId: subOffId,
+        sectionId: 'sec_sub_off_1',
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: 'Footwork & Release gegen Press',
+        sortOrder: 0,
+        durationMode: 'fixed_duration',
+        durationMinutes: 5,
+        fixedStartTime: null,
+        payload: { richtext: '3x je Seite · Fokus auf Hand-Swipe und Schulter-Tiefe.' },
+        rules: createDefaultRules({
+          responsibleFor: { allMembers: false, roles: [], tags: [], userUuids: ['user-oc'], trackLabels: [], freeText: [] },
+          editableBy: { allMembers: false, roles: [], tags: [], userUuids: ['user-oc'], trackLabels: [], freeText: [] },
+        }),
+        attachments: [],
+      },
+      {
+        id: 'slot_sub_off_2',
+        runbookId: subOffId,
+        sectionId: 'sec_sub_off_1',
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: 'Quick-Game Timing (Slant / Flat)',
+        sortOrder: 1,
+        durationMode: 'fixed_duration',
+        durationMinutes: 5,
+        fixedStartTime: null,
+        payload: { richtext: 'Ball verlässt Hand beim 3. Schritt; WR hält 5-Yard-Tiefe.' },
+        rules: createDefaultRules({
+          responsibleFor: { allMembers: false, roles: [], tags: [], userUuids: ['user-oc'], trackLabels: [], freeText: [] },
+          editableBy: { allMembers: false, roles: [], tags: [], userUuids: ['user-oc'], trackLabels: [], freeText: [] },
+        }),
+        attachments: [],
+      },
+    ],
+    couplings: [],
+    createdBy: 'user-hc',
+    createdAt: now,
+    updatedAt: now,
+    parentRunbookId: rb1Id,
+    parentSlotId: 'slot_off_1',
+    delegatedToUserUuid: 'user-oc',
+  };
+
+  const links: StoredRunbookLinkRow[] = [
+    {
+      id: 'rbl_seed_off_1',
+      parent_runbook_id: rb1Id,
+      parent_slot_id: 'slot_off_1',
+      child_runbook_id: subOffId,
+      link_mode: 'instance',
+      created_by: 'user-hc',
+      created_at: now,
+    },
+  ];
+
   return {
     runbooks: [
       toStoredRunbookRow(rb1),
@@ -884,8 +1005,10 @@ function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlock
       toStoredRunbookRow(privateTplHc),
       toStoredRunbookRow(privateDraftHc),
       toStoredRunbookRow(privateTplOc),
+      toStoredRunbookRow(subOff),
     ],
     blockDefs: [toStoredBlockDefRow(customFieldSetup), toStoredBlockDefRow(privateVideoStation)],
+    links,
   };
 }
 
@@ -894,9 +1017,10 @@ function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlock
  * Führt die exakten Queries aus `src/server/index.ts` ohne externe DB aus.
  */
 export function createInMemoryRunbookDb(seed = true): PluginDbScope {
-  const initial = seed ? buildSeedData() : { runbooks: [], blockDefs: [] };
+  const initial = seed ? buildSeedData() : { runbooks: [], blockDefs: [], links: [] };
   const runbooks: StoredRunbookRow[] = [...initial.runbooks];
   const blockDefs: StoredBlockDefRow[] = [...initial.blockDefs];
+  const links: StoredRunbookLinkRow[] = [...initial.links];
 
   return {
     schemaName: 'plugin_runbook',
@@ -959,6 +1083,14 @@ export function createInMemoryRunbookDb(seed = true): PluginDbScope {
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }
 
+      if (q.startsWith('SELECT * FROM runbooks WHERE delegated_to_user_uuid = $1')) {
+        const [uid] = params as [string];
+        const rows = runbooks
+          .filter((r) => r.delegated_to_user_uuid === uid)
+          .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+        return { rows: rows as unknown as T[], rowCount: rows.length };
+      }
+
       if (q.startsWith('SELECT * FROM runbooks WHERE id = $1')) {
         const [id] = params as [string];
         const rows = runbooks.filter((r) => r.id === id);
@@ -986,6 +1118,9 @@ export function createInMemoryRunbookDb(seed = true): PluginDbScope {
           created_by: params[16] as string,
           created_at: params[17] as string,
           updated_at: params[18] as string,
+          parent_runbook_id: (params[19] as string | null) ?? null,
+          parent_slot_id: (params[20] as string | null) ?? null,
+          delegated_to_user_uuid: (params[21] as string | null) ?? null,
         };
         runbooks.unshift(row);
         return { rows: [row] as unknown as T[], rowCount: 1 };
@@ -1074,6 +1209,68 @@ export function createInMemoryRunbookDb(seed = true): PluginDbScope {
         );
         if (idx >= 0) blockDefs.splice(idx, 1);
         return { rows: [], rowCount: idx >= 0 ? 1 : 0 };
+      }
+
+      // --- runbook_links ---
+      if (q.startsWith('SELECT * FROM runbook_links WHERE parent_runbook_id = ANY($1')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const rows = links.filter((l) => ids.has(l.parent_runbook_id));
+        return { rows: rows as unknown as T[], rowCount: rows.length };
+      }
+
+      if (q.startsWith('SELECT * FROM runbook_links WHERE child_runbook_id = ANY($1')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const rows = links.filter((l) => ids.has(l.child_runbook_id));
+        return { rows: rows as unknown as T[], rowCount: rows.length };
+      }
+
+      if (q.startsWith('SELECT * FROM runbook_links WHERE parent_runbook_id = $1')) {
+        const [parentId] = params as [string];
+        const rows = links.filter((l) => l.parent_runbook_id === parentId);
+        return { rows: rows as unknown as T[], rowCount: rows.length };
+      }
+
+      if (q.startsWith('INSERT INTO runbook_links')) {
+        const row: StoredRunbookLinkRow = {
+          id: params[0] as string,
+          parent_runbook_id: params[1] as string,
+          parent_slot_id: params[2] as string,
+          child_runbook_id: params[3] as string,
+          link_mode: params[4] as 'instance' | 'linked_draft',
+          created_by: params[5] as string,
+          created_at: params[6] as string,
+        };
+        const existingIdx = links.findIndex(
+          (l) => l.parent_runbook_id === row.parent_runbook_id && l.parent_slot_id === row.parent_slot_id
+        );
+        if (existingIdx >= 0) {
+          links[existingIdx] = { ...row, id: links[existingIdx].id };
+        } else {
+          links.unshift(row);
+        }
+        return { rows: [row] as unknown as T[], rowCount: 1 };
+      }
+
+      if (q.startsWith('DELETE FROM runbook_links WHERE parent_runbook_id = $1 AND parent_slot_id = $2')) {
+        const [parentId, slotId] = params as [string, string];
+        const before = links.length;
+        for (let i = links.length - 1; i >= 0; i -= 1) {
+          if (links[i].parent_runbook_id === parentId && links[i].parent_slot_id === slotId) {
+            links.splice(i, 1);
+          }
+        }
+        return { rows: [], rowCount: before - links.length };
+      }
+
+      if (q.startsWith('DELETE FROM runbook_links WHERE parent_runbook_id = $1 OR child_runbook_id = $1')) {
+        const [rbId] = params as [string];
+        const before = links.length;
+        for (let i = links.length - 1; i >= 0; i -= 1) {
+          if (links[i].parent_runbook_id === rbId || links[i].child_runbook_id === rbId) {
+            links.splice(i, 1);
+          }
+        }
+        return { rows: [], rowCount: before - links.length };
       }
 
       return { rows: [], rowCount: 0 };

@@ -15,8 +15,11 @@ import { formatRuleTargetSummary } from './rules';
 import { computeRunbookSchedule, parseTimeToMinutes } from './timing';
 import type {
   BlockDefinition,
+  ExportLevelSelection,
+  RunbookHierarchyNode,
   RunbookPdfmeProfile,
   RunbookRecord,
+  SubRunbookLinkMode,
   TimelineSection,
   TimelineSlot,
 } from './types';
@@ -33,6 +36,17 @@ export interface RunbookExportEnvelope {
   runbook: Omit<RunbookRecord, 'id' | 'uri' | 'scopeType' | 'scopeId' | 'createdBy' | 'createdAt' | 'updatedAt'>;
   /** Eingebettete Custom-Block-Definitionen für verlustfreien Import in andere Spaces */
   blockDefinitions: Array<Omit<BlockDefinition, 'id' | 'scopeType' | 'scopeId' | 'createdBy' | 'createdAt' | 'updatedAt'>>;
+  /** Optionale ausgewählte Unter-Runbooks bei mehrstufigem Ebenen-Export */
+  subRunbooks?: Array<{
+    parentSlotId: string | null;
+    parentSlotTitle: string | null;
+    depth: number;
+    linkMode: SubRunbookLinkMode | null;
+    runbook: Omit<
+      RunbookRecord,
+      'id' | 'uri' | 'scopeType' | 'scopeId' | 'createdBy' | 'createdAt' | 'updatedAt'
+    >;
+  }>;
 }
 
 export interface BlockExportEnvelope {
@@ -663,3 +677,193 @@ export function buildPdfmeInputs(
     generatedDate: new Date().toLocaleDateString('de-DE'),
   };
 }
+
+// --- Ebenen-gesteuerter Hierarchie-Export (Druck, pdfme, Markdown, JSON) ---
+
+export function isHierarchyNodeSelected(
+  node: RunbookHierarchyNode,
+  selection: ExportLevelSelection
+): boolean {
+  if (node.depth === 0) return true;
+  if (selection.preset === 'overview') return false;
+  if (selection.preset === 'depth1') return node.depth <= 1;
+  if (selection.preset === 'all') return true;
+  return (selection.includedRunbookIds ?? []).includes(node.runbook.id);
+}
+
+/** Sammelt alle ausgewählten Unter-Runbooks (Ebene >= 1) in stabiler Ablaufreihenfolge. */
+export function collectSelectedDescendants(
+  tree: RunbookHierarchyNode,
+  selection: ExportLevelSelection
+): RunbookHierarchyNode[] {
+  const result: RunbookHierarchyNode[] = [];
+  const visit = (node: RunbookHierarchyNode) => {
+    for (const child of node.children) {
+      const selected = isHierarchyNodeSelected(child, selection);
+      if (selected) {
+        result.push(child);
+      }
+      // Im Custom-Modus können auch Ebene-2-Stationen gezielt angewählt sein
+      if (selected || selection.preset === 'custom') {
+        visit(child);
+      }
+    }
+  };
+  visit(tree);
+  return result;
+}
+
+export function filterHierarchyTree(
+  tree: RunbookHierarchyNode,
+  selection: ExportLevelSelection
+): RunbookHierarchyNode {
+  const filterNode = (node: RunbookHierarchyNode): RunbookHierarchyNode => {
+    const nextChildren: RunbookHierarchyNode[] = [];
+    for (const child of node.children) {
+      const filteredChild = filterNode(child);
+      if (isHierarchyNodeSelected(child, selection) || filteredChild.children.length > 0) {
+        nextChildren.push(filteredChild);
+      }
+    }
+    return {
+      ...node,
+      children: nextChildren,
+    };
+  };
+  return filterNode(tree);
+}
+
+export function describeExportSelection(
+  tree: RunbookHierarchyNode,
+  selection: ExportLevelSelection
+): string {
+  if (selection.preset === 'overview') return 'Nur Übersicht (Ebene 0)';
+  if (selection.preset === 'depth1') return 'Übersicht + Ebene 1';
+  if (selection.preset === 'all') return 'Alle Ebenen komplett';
+  const count = collectSelectedDescendants(tree, selection).length;
+  return count === 0
+    ? 'Individuell (nur Ebene 0)'
+    : `Individuell (${count} Unter-Runbook${count === 1 ? '' : 's'})`;
+}
+
+/** Erzeugt ein mehrstufiges Markdown-Dokument gemäß gewählter Ebenen-Auswahl. */
+export function exportHierarchyToMarkdown(
+  tree: RunbookHierarchyNode,
+  selection: ExportLevelSelection
+): string {
+  const parts: string[] = [exportRunbookToMarkdown(tree.runbook)];
+  const descendants = collectSelectedDescendants(tree, selection);
+
+  for (const child of descendants) {
+    const budgetNote =
+      child.budgetMinutes !== null
+        ? `Budget: ${child.budgetMinutes} Min · Verplant: ${child.plannedMinutes} Min${
+            child.overBudgetMinutes > 0 ? ` (+${child.overBudgetMinutes} Min über Budget)` : ''
+          }`
+        : `Verplant: ${child.plannedMinutes} Min`;
+
+    const childMd = exportRunbookToMarkdown(child.runbook)
+      .replace(/^# /m, `## Detail-Runbook (Ebene ${child.depth}): `);
+
+    parts.push(
+      [
+        '---',
+        '',
+        `> **Eingebunden in Slot:** ${child.parentSlotTitle ?? 'Unter-Slot'} · ${budgetNote}`,
+        '',
+        childMd,
+      ].join('\n')
+    );
+  }
+
+  return parts.join('\n\n');
+}
+
+/** Erzeugt standardisierte `pdfme`-Inputs inkl. gezielt ausgewählter Unter-Runbook-Ebenen. */
+export function buildHierarchyPdfmeInputs(
+  tree: RunbookHierarchyNode,
+  profile: RunbookPdfmeProfile,
+  selection: ExportLevelSelection,
+  options?: { spaceName?: string; groupTag?: string }
+): Record<string, unknown> {
+  const base = buildPdfmeInputs(tree.runbook, profile, options);
+  const timelineTable = Array.isArray(base.timelineTable)
+    ? [...(base.timelineTable as string[][])]
+    : [];
+  const checklistTable = Array.isArray(base.checklistTable)
+    ? [...(base.checklistTable as string[][])]
+    : [];
+
+  const descendants = collectSelectedDescendants(tree, selection);
+  for (const child of descendants) {
+    const childInputs = buildPdfmeInputs(child.runbook, profile, options);
+    const prefix = `↳ E${child.depth} · ${child.runbook.title}`;
+    const childTimeline = Array.isArray(childInputs.timelineTable)
+      ? (childInputs.timelineTable as string[][])
+      : [];
+    const childChecklists = Array.isArray(childInputs.checklistTable)
+      ? (childInputs.checklistTable as string[][])
+      : [];
+
+    for (const row of childTimeline) {
+      timelineTable.push([
+        row[0] ?? '',
+        row[1] ?? '',
+        `${prefix}${row[2] && row[2] !== 'Alle' ? ` (${row[2]})` : ''}`,
+        row[3] ?? '',
+        row[4] ?? '',
+        row[5] ?? '',
+      ]);
+    }
+    for (const chk of childChecklists) {
+      checklistTable.push([`${child.runbook.title} · ${chk[0] ?? ''}`, chk[1] ?? '', chk[2] ?? '']);
+    }
+  }
+
+  return {
+    ...base,
+    exportLevelsLabel: describeExportSelection(tree, selection),
+    timelineTable,
+    checklistTable,
+  };
+}
+
+/** Exportiert ein Runbook inkl. ausgewählter Unter-Runbooks als `.runbook.json`. */
+export function buildHierarchyExportEnvelope(
+  tree: RunbookHierarchyNode,
+  customDefs: readonly BlockDefinition[],
+  selection: ExportLevelSelection
+): RunbookExportEnvelope {
+  const descendants = collectSelectedDescendants(tree, selection);
+  const usedSlugs = new Set<string>();
+  const collectSlugs = (rb: RunbookRecord) => {
+    for (const m of rb.metaBlocks) usedSlugs.add(m.blockTypeSlug);
+    for (const s of rb.slots) usedSlugs.add(s.blockTypeSlug);
+  };
+  collectSlugs(tree.runbook);
+  for (const d of descendants) collectSlugs(d.runbook);
+
+  const builtinSlugs = new Set(BUILTIN_BLOCK_DEFINITIONS.map((b) => b.slug));
+  const embeddedDefs = customDefs
+    .filter((d) => usedSlugs.has(d.slug) && !builtinSlugs.has(d.slug))
+    .map(stripBlockDefMetadata);
+
+  return {
+    schema: RUNBOOK_EXPORT_SCHEMA,
+    exportedAt: new Date().toISOString(),
+    runbook: stripRunbookMetadata(tree.runbook),
+    blockDefinitions: embeddedDefs,
+    ...(descendants.length > 0
+      ? {
+          subRunbooks: descendants.map((d) => ({
+            parentSlotId: d.parentSlotId,
+            parentSlotTitle: d.parentSlotTitle ?? null,
+            depth: d.depth,
+            linkMode: d.linkMode,
+            runbook: stripRunbookMetadata(d.runbook),
+          })),
+        }
+      : {}),
+  };
+}
+

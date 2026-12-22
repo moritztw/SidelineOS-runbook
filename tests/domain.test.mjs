@@ -372,3 +372,117 @@ test('Import/Export-Roundtrip für Custom-Block, Runbook & pdfme-Profile', async
   assert.equal(Array.isArray(pdfMaster.timelineTable), true);
   assert.equal(pdfMaster.timelineTable.length, 1);
 });
+
+test('Ebenen-Export: Markdown, pdfme und JSON respektieren overview, depth_1, all und custom präzise', async () => {
+  const {
+    exportHierarchyToMarkdown,
+    buildHierarchyPdfmeInputs,
+    buildHierarchyExportEnvelope,
+  } = await loadTsModule('src/domain/importExport.ts');
+  const { createDefaultRules } = await loadTsModule('src/domain/blocks.ts');
+
+  const mkRb = (id, title, slotTitle) => ({
+    id,
+    uri: `sideline://runbook/plan/${id}`,
+    scopeType: 'space',
+    scopeId: 'sp1',
+    kind: 'draft',
+    status: 'published',
+    title,
+    subtitle: '',
+    templateCategory: 'Training',
+    eventUri: null,
+    eventSnapshot: null,
+    startTime: '18:30',
+    endTime: null,
+    metaBlocks: [],
+    sections: [{ id: `sec_${id}`, runbookId: id, title: 'Phase', layout: 'full', sortOrder: 0, tracks: [] }],
+    slots: [
+      {
+        id: `sl_${id}`,
+        runbookId: id,
+        sectionId: `sec_${id}`,
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: slotTitle,
+        sortOrder: 0,
+        durationMode: 'fixed_duration',
+        durationMinutes: 10,
+        fixedStartTime: null,
+        payload: { richtext: `Details für ${slotTitle}` },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    couplings: [],
+    createdBy: 'u1',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+
+  const tree = {
+    runbook: mkRb('root', 'Haupttraining', 'Indy Slot'),
+    depth: 0,
+    parentSlotId: null,
+    parentSlotTitle: null,
+    linkMode: null,
+    budgetMinutes: null,
+    plannedMinutes: 10,
+    overBudgetMinutes: 0,
+    children: [
+      {
+        runbook: mkRb('sub_off', 'Offense Indy', 'WR Route Tree'),
+        depth: 1,
+        parentSlotId: 'sl_root',
+        parentSlotTitle: 'Indy Slot',
+        linkMode: 'instance',
+        budgetMinutes: 10,
+        plannedMinutes: 10,
+        overBudgetMinutes: 0,
+        children: [
+          {
+            runbook: mkRb('sub_station', 'WR Release Station', '3-Step Release'),
+            depth: 2,
+            parentSlotId: 'sl_sub_off',
+            parentSlotTitle: 'WR Route Tree',
+            linkMode: 'instance',
+            budgetMinutes: 10,
+            plannedMinutes: 10,
+            overBudgetMinutes: 0,
+            children: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  // 1. Nur Übersicht (Ebene 0)
+  const mdOverview = exportHierarchyToMarkdown(tree, { preset: 'overview', includedRunbookIds: [] });
+  assert.ok(mdOverview.includes('# Haupttraining'));
+  assert.equal(mdOverview.includes('Offense Indy'), false);
+  assert.equal(mdOverview.includes('WR Release Station'), false);
+
+  // 2. Ebene 0 + 1
+  const mdDepth1 = exportHierarchyToMarkdown(tree, { preset: 'depth1', includedRunbookIds: [] });
+  assert.ok(mdDepth1.includes('Detail-Runbook (Ebene 1): Offense Indy'));
+  assert.equal(mdDepth1.includes('WR Release Station'), false);
+
+  // 3. Alle Ebenen komplett
+  const mdAll = exportHierarchyToMarkdown(tree, { preset: 'all', includedRunbookIds: [] });
+  assert.ok(mdAll.includes('Detail-Runbook (Ebene 1): Offense Indy'));
+  assert.ok(mdAll.includes('Detail-Runbook (Ebene 2): WR Release Station'));
+
+  // 4. Individuell (nur Ebene-2-Station selektiert)
+  const pdfCustom = buildHierarchyPdfmeInputs(tree, 'master', {
+    preset: 'custom',
+    includedRunbookIds: ['sub_station'],
+  });
+  assert.equal(pdfCustom.timelineTable.length, 2);
+  assert.ok(pdfCustom.timelineTable[1][2].includes('E2 · WR Release Station'));
+
+  // 5. JSON-Hierarchie-Export enthält ausgewählte Unter-Runbooks
+  const jsonAll = buildHierarchyExportEnvelope(tree, [], { preset: 'all', includedRunbookIds: [] });
+  assert.equal(jsonAll.subRunbooks?.length, 2);
+});
+

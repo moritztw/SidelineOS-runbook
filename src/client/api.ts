@@ -5,9 +5,11 @@ import type {
   CouplingMode,
   EventSnapshot,
   PersonalLibraryData,
+  RunbookHierarchyNode,
   RunbookKind,
   RunbookRecord,
   SlotCoupling,
+  SubRunbookLinkMode,
   TransferItemType,
 } from '../domain/types';
 
@@ -99,6 +101,47 @@ export const runbookApi = {
     runbookId: string
   ): Promise<{ runbook: RunbookRecord }> {
     return jsonRequest(`${getRunbookApiBase(ctx)}/runbooks/${encodeURIComponent(runbookId)}`);
+  },
+
+  getRunbookTree(
+    ctx: PluginLaufzeitKontext,
+    runbookId: string
+  ): Promise<{ tree: RunbookHierarchyNode }> {
+    return jsonRequest(`${getRunbookApiBase(ctx)}/runbooks/${encodeURIComponent(runbookId)}/tree`);
+  },
+
+  attachSubRunbook(
+    ctx: PluginLaufzeitKontext,
+    parentId: string,
+    slotId: string,
+    payload: {
+      source: 'blank' | 'template' | 'draft';
+      templateId?: string;
+      draftId?: string;
+      title?: string;
+      delegatedToUserUuid?: string | null;
+    }
+  ): Promise<{ runbook: RunbookRecord; subRunbook: RunbookRecord; linkMode: SubRunbookLinkMode }> {
+    return jsonRequest(
+      `${getRunbookApiBase(ctx)}/runbooks/${encodeURIComponent(parentId)}/slots/${encodeURIComponent(slotId)}/sub-runbook`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  detachSubRunbook(
+    ctx: PluginLaufzeitKontext,
+    parentId: string,
+    slotId: string
+  ): Promise<{ runbook: RunbookRecord }> {
+    return jsonRequest(
+      `${getRunbookApiBase(ctx)}/runbooks/${encodeURIComponent(parentId)}/slots/${encodeURIComponent(slotId)}/sub-runbook`,
+      {
+        method: 'DELETE',
+      }
+    );
   },
 
   createRunbook(

@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookmarkPlus,
   Calendar,
   CheckCircle2,
+  ChevronRight,
   Filter,
+  Layers,
   LayoutTemplate,
   Lock,
   Plus,
+  Printer,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -33,10 +38,12 @@ import {
   type CouplingMode,
   type RunbookMetaBlock,
   type RunbookRecord,
+  type SubRunbookSlotSummary,
   type TimelineSlot,
 } from '../../domain/types';
 import { fetchAttendanceSummary } from '../api';
 import { BlockContentCard, type AvailableMemberOption } from './BlockRenderer';
+import type { SubRunbookAttachPayload } from './SubRunbookModal';
 import { TimelineView } from './TimelineView';
 
 type PerspectiveFilter =
@@ -45,11 +52,24 @@ type PerspectiveFilter =
   | { kind: 'mine_editable' }
   | { kind: 'tag'; tag: string };
 
+export interface BreadcrumbEntry {
+  id: string;
+  title: string;
+  slotId?: string;
+  slotTitle?: string;
+  startTime?: string;
+  budgetMinutes?: number | null;
+}
+
 interface RunbookEditorProps {
   ctx: PluginLaufzeitKontext;
   runbook: RunbookRecord;
+  breadcrumbStack: BreadcrumbEntry[];
+  currentDepth: number;
   templates: RunbookRecord[];
   personalTemplates?: RunbookRecord[];
+  drafts?: RunbookRecord[];
+  personalDrafts?: RunbookRecord[];
   allBlockDefs: BlockDefinition[];
   availableTags: string[];
   availableMembers: AvailableMemberOption[];
@@ -67,13 +87,22 @@ interface RunbookEditorProps {
   onSaveAsTemplate: (title: string) => Promise<void>;
   onApplyTemplate: (templateId: string) => Promise<void>;
   onOpenBlockDesignerFromExisting: (draft: Partial<BlockDefinition>) => void;
+  onAttachSubRunbook: (slotId: string, payload: SubRunbookAttachPayload) => Promise<void>;
+  onDetachSubRunbook: (slotId: string) => Promise<void>;
+  onOpenSubRunbook: (slot: TimelineSlot, summary?: SubRunbookSlotSummary) => void;
+  onNavigateBreadcrumb: (index: number) => void;
+  onOpenExportConfigurator?: () => void;
 }
 
 export function RunbookEditor({
   ctx,
   runbook,
+  breadcrumbStack,
+  currentDepth,
   templates,
   personalTemplates = [],
+  drafts = [],
+  personalDrafts = [],
   allBlockDefs,
   availableTags,
   availableMembers,
@@ -86,6 +115,11 @@ export function RunbookEditor({
   onSaveAsTemplate,
   onApplyTemplate,
   onOpenBlockDesignerFromExisting,
+  onAttachSubRunbook,
+  onDetachSubRunbook,
+  onOpenSubRunbook,
+  onNavigateBreadcrumb,
+  onOpenExportConfigurator,
 }: RunbookEditorProps) {
   const [filter, setFilter] = useState<PerspectiveFilter>({ kind: 'all' });
   const [addingMeta, setAddingMeta] = useState(false);
@@ -215,14 +249,29 @@ export function RunbookEditor({
 
   const personalTplList = personalTemplates.filter((t) => t.id !== runbook.id);
 
+  // Ermittle geerbtes Budget (aus aktivem Drilldown oder aus usedIn-Verknüpfungen)
+  const activeParentCrumb =
+    breadcrumbStack.length > 0 ? breadcrumbStack[breadcrumbStack.length - 1] : null;
+  const primaryUsage = runbook.usedIn && runbook.usedIn.length > 0 ? runbook.usedIn[0] : null;
+  const effectiveBudgetMinutes =
+    activeParentCrumb?.budgetMinutes ?? primaryUsage?.budgetMinutes ?? null;
+  const effectiveParentTitle = activeParentCrumb?.title ?? primaryUsage?.parentTitle ?? null;
+  const overBudgetMinutes =
+    effectiveBudgetMinutes !== null
+      ? Math.max(0, schedule.totalDurationMinutes - effectiveBudgetMinutes)
+      : 0;
+  const delegatedOwnerName = runbook.delegatedToUserUuid
+    ? memberNamesByUuid[runbook.delegatedToUserUuid] ?? runbook.delegatedToUserUuid
+    : null;
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[256px_1fr] gap-6 items-start">
-      {/* Linke Sidebar: Perspektivwechsel & Vorlagen */}
+    <div className="grid grid-cols-1 lg:grid-cols-[248px_1fr] gap-6 items-start">
+      {/* Linke Sidebar (wie im Mockup: Perspektiven, Gruppen-Filter, Vorlagen & PDF) */}
       <aside className="space-y-4 sl-rb-no-print lg:sticky lg:top-4">
         <div className="sl-rb-surface p-4 space-y-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-sl-heading">
             <Filter className="w-3.5 h-3.5 text-sl-muted" />
-            <span>Perspektive</span>
+            <span>Ansichten &amp; Filter</span>
           </div>
 
           <div className="space-y-1">
@@ -230,14 +279,14 @@ export function RunbookEditor({
               [
                 {
                   id: 'all',
-                  label: 'Gesamtplan',
+                  label: 'Ablauf & Timeline',
                   count: runbook.slots.length,
                   active: filter.kind === 'all',
                   onClick: () => setFilter({ kind: 'all' }),
                 },
                 {
                   id: 'mine_responsible',
-                  label: 'Meine Leitung',
+                  label: 'Nur meine Slots',
                   count: runbook.slots.filter((s) => isResponsibleForBlock(s.rules, actor)).length,
                   active: filter.kind === 'mine_responsible',
                   onClick: () => setFilter({ kind: 'mine_responsible' }),
@@ -309,12 +358,23 @@ export function RunbookEditor({
           )}
         </div>
 
-        {/* Vorlagen-Steuerung */}
+        {/* Vorlagen & Export-Aktionen */}
         <div className="sl-rb-surface p-4 space-y-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-sl-heading">
             <LayoutTemplate className="w-3.5 h-3.5 text-sl-muted" />
-            <span>Vorlagen</span>
+            <span>Vorlagen &amp; PDF</span>
           </div>
+
+          {onOpenExportConfigurator && (
+            <button
+              type="button"
+              onClick={onOpenExportConfigurator}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:border-sl-accent whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5 text-sl-muted" />
+              Drucken &amp; Export (Ebenen)
+            </button>
+          )}
 
           {manager && runbook.kind !== 'template' && (
             <button
@@ -331,7 +391,7 @@ export function RunbookEditor({
               className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface-2 text-sl-heading hover:bg-sl-canvas whitespace-nowrap shrink-0"
             >
               <BookmarkPlus className="w-3.5 h-3.5" />
-              {savingTpl ? 'Speichert …' : 'Als Vorlage sichern'}
+              {savingTpl ? 'Speichert …' : 'Als Vorlage speichern'}
             </button>
           )}
 
@@ -351,7 +411,7 @@ export function RunbookEditor({
                         type="button"
                         onClick={() => void onApplyTemplate(tpl.id)}
                         className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-heading truncate"
-                        title={`Vorlage „${tpl.title}“ anwenden`}
+                        title={`Vorlage „${tpl.title}“ laden`}
                       >
                         {tpl.title}
                       </button>
@@ -399,8 +459,87 @@ export function RunbookEditor({
         </div>
       </aside>
 
-      {/* Rechte Hauptfläche: Ruhiges Dokument */}
-      <div className="space-y-8 min-w-0 max-w-[1120px]">
+      {/* Rechte Hauptfläche */}
+      <div className="space-y-6 min-w-0 max-w-[1140px]">
+        {/* Breadcrumb-Navigation bei Unter-Runbooks */}
+        {breadcrumbStack.length > 0 && (
+          <nav
+            aria-label="Runbook-Ebenen"
+            className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sl-border bg-sl-surface text-xs sl-rb-no-print"
+          >
+            <Layers className="w-3.5 h-3.5 text-sl-accent shrink-0 mr-1" />
+            {breadcrumbStack.map((crumb, idx) => (
+              <span key={`${crumb.id}-${idx}`} className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onNavigateBreadcrumb(idx)}
+                  className="text-sl-muted hover:text-sl-accent hover:underline font-medium"
+                >
+                  {crumb.title}
+                </button>
+                <ChevronRight className="w-3.5 h-3.5 text-sl-muted shrink-0" />
+              </span>
+            ))}
+            <span className="font-semibold text-sl-heading truncate">{runbook.title}</span>
+            <span className="ml-auto text-[11px] sl-rb-mono text-sl-muted">
+              Ebene {currentDepth} / 2
+            </span>
+          </nav>
+        )}
+
+        {/* Zeitbudget- & Verwendungs-Banner bei Unter-Runbooks / verknüpften Entwürfen */}
+        {(effectiveParentTitle || delegatedOwnerName) && (
+          <div
+            className={`px-4 py-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              overBudgetMinutes > 0
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                : 'border-sl-border bg-sl-surface-2/70 text-sl-text'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              {overBudgetMinutes > 0 ? (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              ) : (
+                <UserCheck className="w-4 h-4 text-sl-accent shrink-0" />
+              )}
+              {effectiveParentTitle && (
+                <span>
+                  Eingebunden in <strong className="text-sl-heading">{effectiveParentTitle}</strong>
+                </span>
+              )}
+              {delegatedOwnerName && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Verwaltet von <strong className="text-sl-heading">{delegatedOwnerName}</strong>
+                  </span>
+                </>
+              )}
+              {runbook.usedIn && runbook.usedIn.length > 1 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Insgesamt in {runbook.usedIn.length} Plänen live verknüpft</span>
+                </>
+              )}
+            </div>
+
+            {effectiveBudgetMinutes !== null && (
+              <div className="sl-rb-mono font-medium">
+                {overBudgetMinutes > 0 ? (
+                  <span>
+                    +{overBudgetMinutes} Min über Budget ({schedule.totalDurationMinutes} /{' '}
+                    {effectiveBudgetMinutes} Min)
+                  </span>
+                ) : (
+                  <span>
+                    Budget: {schedule.totalDurationMinutes} / {effectiveBudgetMinutes} Min
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Dokument-Kopf */}
         <header className="sl-rb-surface p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -409,9 +548,11 @@ export function RunbookEditor({
                 <span>
                   {runbook.kind === 'template'
                     ? 'Vorlage'
-                    : runbook.eventUri
-                      ? 'Termin-Runbook'
-                      : 'Entwurf'}
+                    : runbook.parentRunbookId
+                      ? 'Unter-Runbook'
+                      : runbook.eventUri
+                        ? 'Termin-Runbook'
+                        : 'Entwurf'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{runbook.templateCategory}</span>
@@ -447,6 +588,7 @@ export function RunbookEditor({
                 ) : (
                   manager &&
                   runbook.kind !== 'template' &&
+                  !runbook.parentRunbookId &&
                   ctx.openEntityPicker && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -597,17 +739,12 @@ export function RunbookEditor({
           )}
         </header>
 
-        {/* Bereich A: Kontext & Meta-Blöcke */}
-        <section className="space-y-4">
+        {/* Bereich A: Kontext & Meta-Blöcke (3-Spalten-Raster wie im Mockup) */}
+        <section className="space-y-3.5">
           <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="sl-rb-display text-base font-semibold text-sl-heading">
-                Kontext &amp; Meta-Blöcke
-              </h2>
-              <p className="text-xs text-sl-muted">
-                Treffpunkt, Packlisten, Fokus und eigene Aufgabenblöcke ohne festen Zeitslot.
-              </p>
-            </div>
+            <h2 className="sl-rb-display text-base font-semibold text-sl-heading">
+              Kontext &amp; Meta-Blöcke
+            </h2>
             {manager && (
               <button
                 type="button"
@@ -615,7 +752,7 @@ export function RunbookEditor({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:bg-sl-surface-2 whitespace-nowrap shrink-0 sl-rb-no-print"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Meta-Block
+                Info-Block
               </button>
             )}
           </div>
@@ -644,7 +781,7 @@ export function RunbookEditor({
           )}
 
           {visibleMetaBlocks.length === 0 ? (
-            <div className="p-6 rounded-lg border border-dashed border-sl-border text-xs text-sl-muted text-center">
+            <div className="p-5 rounded-lg border border-dashed border-sl-border text-xs text-sl-muted text-center">
               Keine Meta-Blöcke für die aktive Perspektive sichtbar.
             </div>
           ) : (
@@ -667,6 +804,7 @@ export function RunbookEditor({
                     availableMembers={availableMembers}
                     availableTrackLabels={allTrackLabels}
                     memberNamesByUuid={memberNamesByUuid}
+                    compact
                     onChangeTitle={(nextTitle) =>
                       void onPatchMetaBlock(block.id, { title: nextTitle })
                     }
@@ -707,13 +845,18 @@ export function RunbookEditor({
           )}
         </section>
 
-        {/* Bereich B: Timeline mit parallelen Tracks, Koppelungen & Anker-Dauer */}
+        {/* Bereich B: Timeline mit Mockup-Zeitzeilen, parallelen Tracks & Unter-Runbooks */}
         <TimelineView
           ctx={ctx}
           runbook={runbook}
           schedule={schedule}
           actor={actor}
+          currentDepth={currentDepth}
           allBlockDefs={allBlockDefs}
+          templates={templates}
+          personalTemplates={personalTemplates}
+          drafts={drafts}
+          personalDrafts={personalDrafts}
           visibleSlotIds={visibleSlotIds}
           attendance={attendance}
           availableTags={availableTags}
@@ -723,6 +866,9 @@ export function RunbookEditor({
           onPatchSlot={onPatchSlot}
           onAddCoupling={onAddCoupling}
           onRemoveCoupling={onRemoveCoupling}
+          onAttachSubRunbook={onAttachSubRunbook}
+          onDetachSubRunbook={onDetachSubRunbook}
+          onOpenSubRunbook={onOpenSubRunbook}
           onSaveSlotAsBlockTemplate={(slot: TimelineSlot) => {
             const def = resolveBlockDefinition(slot.blockTypeSlug, allBlockDefs);
             onOpenBlockDesignerFromExisting({

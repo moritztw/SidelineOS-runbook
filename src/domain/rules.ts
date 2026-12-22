@@ -16,11 +16,14 @@ function matchesTarget(target: RuleTarget, actor: ActorContext): boolean {
 }
 
 export function isRunbookManager(
-  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId'>,
+  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId' | 'delegatedToUserUuid'>,
   actor: ActorContext
 ): boolean {
   if (actor.isReadOnly) return false;
-  if (actor.scopeType === 'user' && runbook.scopeType === 'user' && runbook.scopeId === actor.userUuid) {
+  if (runbook.scopeType === 'user' && runbook.scopeId === actor.userUuid) {
+    return true;
+  }
+  if (runbook.delegatedToUserUuid && runbook.delegatedToUserUuid === actor.userUuid) {
     return true;
   }
   if (runbook.createdBy === actor.userUuid) return true;
@@ -30,12 +33,14 @@ export function isRunbookManager(
 /** Regel 1 (👁): Darf der Nutzer diesen Block sehen? */
 export function canViewBlock(
   rules: BlockRuleSet,
-  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId'>,
+  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId' | 'delegatedToUserUuid'>,
   actor: ActorContext
 ): boolean {
-  // Space-Admins, Staff und Ersteller sehen immer alle Blöcke für die Gesamtplanung
+  // Space-Admins, Staff, Ersteller und delegierte Inhaber sehen immer alle Blöcke für die Gesamtplanung
   if (
     runbook.createdBy === actor.userUuid ||
+    (runbook.scopeType === 'user' && runbook.scopeId === actor.userUuid) ||
+    (runbook.delegatedToUserUuid && runbook.delegatedToUserUuid === actor.userUuid) ||
     actor.effectiveRole === 'SPACE_ADMIN' ||
     actor.effectiveRole === 'STAFF'
   ) {
@@ -56,7 +61,7 @@ export function isResponsibleForBlock(rules: BlockRuleSet, actor: ActorContext):
 /** Regel 3 (✎): Darf der Nutzer diesen Block inhaltlich bearbeiten? */
 export function canEditBlock(
   rules: BlockRuleSet,
-  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId'>,
+  runbook: Pick<RunbookRecord, 'createdBy' | 'scopeType' | 'scopeId' | 'delegatedToUserUuid'>,
   actor: ActorContext
 ): boolean {
   if (actor.isReadOnly) return false;

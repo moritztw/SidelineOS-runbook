@@ -131,6 +131,15 @@ export interface TimelineSection {
   tracks: TimelineTrack[];
 }
 
+export type SubRunbookLinkMode = 'instance' | 'linked_draft';
+
+export interface SlotSubRunbookRef {
+  runbookId: string;
+  mode: SubRunbookLinkMode;
+  delegatedToUserUuid?: string | null;
+  titleSnapshot: string;
+}
+
 export interface TimelineSlot {
   id: string;
   runbookId: string;
@@ -149,6 +158,8 @@ export interface TimelineSlot {
   payload: BlockPayload;
   rules: BlockRuleSet;
   attachments: BlockAttachment[];
+  /** Optionales eingebettetes Sub-Runbook (delegierte Instanz oder live verknüpfter Entwurf) */
+  subRunbook?: SlotSubRunbookRef | null;
 }
 
 export interface SlotCoupling {
@@ -169,6 +180,33 @@ export interface EventSnapshot {
   location?: string;
   startsAt?: string;
   endsAt?: string;
+}
+
+export interface RunbookUsageLink {
+  parentRunbookId: string;
+  parentTitle: string;
+  parentScopeType: ScopeTyp;
+  parentScopeId: string;
+  slotId: string;
+  slotTitle: string;
+  linkMode: SubRunbookLinkMode;
+  startTime: string;
+  budgetMinutes: number | null;
+}
+
+export interface SubRunbookSlotSummary {
+  runbookId: string;
+  mode: SubRunbookLinkMode;
+  title: string;
+  slotCount: number;
+  plannedMinutes: number;
+  budgetMinutes: number | null;
+  overBudgetMinutes: number;
+  checklistDone: number;
+  checklistTotal: number;
+  delegatedToUserUuid?: string | null;
+  scopeType: ScopeTyp;
+  hasNestedChildren?: boolean;
 }
 
 export interface RunbookRecord {
@@ -195,6 +233,34 @@ export interface RunbookRecord {
   createdAt: string;
   updatedAt: string;
   accessMode?: 'owner' | 'shared';
+  /** Optionale Eltern-Verknüpfung bei delegierten / aus Vorlage erzeugten Sub-Runbook-Instanzen */
+  parentRunbookId?: string | null;
+  parentSlotId?: string | null;
+  delegatedToUserUuid?: string | null;
+  /** Berechnet vom Server: In welchen übergeordneten Plänen dieses Runbook / dieser Entwurf genutzt wird */
+  usedIn?: RunbookUsageLink[];
+  /** Berechnet vom Server: Kompakte Live-Zusammenfassung je Slot mit Sub-Runbook */
+  subRunbookSummaries?: Record<string, SubRunbookSlotSummary>;
+}
+
+export interface RunbookHierarchyNode {
+  runbook: RunbookRecord;
+  depth: number;
+  parentSlotId: string | null;
+  parentSlotTitle?: string | null;
+  linkMode: SubRunbookLinkMode | null;
+  inheritedStartTime: string;
+  budgetMinutes: number | null;
+  plannedMinutes: number;
+  overBudgetMinutes: number;
+  children: RunbookHierarchyNode[];
+}
+
+export type ExportLevelPreset = 'overview' | 'depth1' | 'all' | 'custom';
+
+export interface ExportLevelSelection {
+  preset: ExportLevelPreset;
+  includedRunbookIds?: string[];
 }
 
 export interface CalculatedSlotTiming {

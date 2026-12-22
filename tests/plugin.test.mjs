@@ -64,9 +64,10 @@ test('Build- & CSS-Zero-Leak-Vertrag: dist/client.js, dist/client.css & dist/ser
   const loadedServer = await import(`file://${path.join(ROOT_DIR, 'dist/server.js')}?t=${Date.now()}`);
   const bp = loadedServer.backendPlugin ?? loadedServer.default;
   assert.equal(bp?.manifest?.id, 'runbook');
-  assert.ok(Array.isArray(bp?.migrations) && bp.migrations.length >= 1);
+  assert.ok(Array.isArray(bp?.migrations) && bp.migrations.length >= 2);
   assert.equal(typeof bp.migrations[0].name, 'string');
   assert.equal(typeof bp.migrations[0].sql, 'string');
+  assert.equal(bp.migrations[1].name, '002_sub_runbooks');
 
   // 3. CSS strikt auf .sl-runbook-scope isoliert, kein globales @import "tailwindcss"
   assert.equal(clientCss.includes('@import "tailwindcss"'), false);
@@ -78,6 +79,7 @@ test('Docs-as-Code-Standard: 4 Kapitel + Logo + README + Workflows vorhanden', a
     'README.md',
     'LICENSE',
     'migrations/001_init_plugin_runbook.sql',
+    'migrations/002_sub_runbooks.sql',
     'docs/01-ueberblick.md',
     'docs/02-nutzer-dokumentation.md',
     'docs/03-administration.md',

@@ -44,11 +44,15 @@ import {
   type BlockDefinition,
   type EventSnapshot,
   type PersonalLibraryData,
+  type RunbookHierarchyNode,
   type RunbookKind,
   type RunbookMetaBlock,
   type RunbookRecord,
   type RunbookStatus,
+  type RunbookUsageLink,
   type SlotCoupling,
+  type SubRunbookLinkMode,
+  type SubRunbookSlotSummary,
   type TimelineSection,
   type TimelineSlot,
   type TransferItemType,
@@ -75,7 +79,22 @@ interface RunbookDbRow {
   created_by: string;
   created_at: string;
   updated_at: string;
+  parent_runbook_id?: string | null;
+  parent_slot_id?: string | null;
+  delegated_to_user_uuid?: string | null;
 }
+
+interface RunbookLinkDbRow {
+  id: string;
+  parent_runbook_id: string;
+  parent_slot_id: string;
+  child_runbook_id: string;
+  link_mode: SubRunbookLinkMode;
+  created_by: string;
+  created_at: string;
+}
+
+const MAX_NESTING_DEPTH = 2; // 0 = Hauptplan, 1 = Gruppe, 2 = Station (max. 3 Ebenen)
 
 interface BlockDefDbRow {
   id: string;
@@ -190,6 +209,9 @@ function rowToRunbook(row: RunbookDbRow, accessMode: 'owner' | 'shared' = 'owner
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     accessMode,
+    parentRunbookId: row.parent_runbook_id ?? null,
+    parentSlotId: row.parent_slot_id ?? null,
+    delegatedToUserUuid: row.delegated_to_user_uuid ?? null,
   };
 }
 
@@ -312,7 +334,7 @@ function remapStructureIds(
 }
 
 async function loadRunbookRow(
-  ctx: LoadAwareCtx,
+  ctx: LoadAwareCtx & { effectiveRole?: PluginBackendKontext['effectiveRole'] },
   runbookId: string
 ): Promise<{ row: RunbookDbRow; accessMode: 'owner' | 'shared' } | null> {
   const { scopeType, scopeId } = getScope(ctx);
@@ -325,11 +347,328 @@ async function loadRunbookRow(
   if (row.scope_type === scopeType && row.scope_id === scopeId) {
     return { row, accessMode: 'owner' };
   }
+  // Persönlicher Eigentümer oder direkt delegierter Verantwortlicher darf immer voll zugreifen
+  if (
+    (row.scope_type === 'user' && row.scope_id === ctx.user.uuid) ||
+    (row.delegated_to_user_uuid && row.delegated_to_user_uuid === ctx.user.uuid)
+  ) {
+    return { row, accessMode: 'owner' };
+  }
+  // Kontrollierter Zugriff auf Sub-Runbooks, die per runbook_links in den aktiven Space eingebettet sind (bis 3 Ebenen)
+  if (scopeType === 'space') {
+    let frontier = [row.id];
+    const visited = new Set<string>(frontier);
+    let linkModeToSpace: SubRunbookLinkMode | null = null;
+    for (let hop = 0; hop < 3 && frontier.length > 0; hop += 1) {
+      const linkRes = await ctx.db.query<RunbookLinkDbRow>(
+        `SELECT * FROM runbook_links WHERE child_runbook_id = ANY($1::text[])`,
+        [frontier]
+      );
+      if (linkRes.rows.length === 0) break;
+      const parentIds = Array.from(new Set(linkRes.rows.map((l) => l.parent_runbook_id)));
+      const parentRes = await ctx.db.query<RunbookDbRow>(
+        `SELECT * FROM runbooks WHERE id = ANY($1::text[])`,
+        [parentIds]
+      );
+      for (const pRow of parentRes.rows) {
+        if (pRow.scope_type === 'space' && pRow.scope_id === scopeId) {
+          const matchingLink = linkRes.rows.find((l) => l.parent_runbook_id === pRow.id);
+          linkModeToSpace = matchingLink?.link_mode ?? 'instance';
+          const canAdminEditInstance =
+            linkModeToSpace === 'instance' &&
+            (ctx.effectiveRole === 'SPACE_ADMIN' || ctx.effectiveRole === 'STAFF');
+          return { row, accessMode: canAdminEditInstance ? 'owner' : 'shared' };
+        }
+      }
+      frontier = parentIds.filter((pid) => !visited.has(pid));
+      for (const pid of frontier) visited.add(pid);
+    }
+  }
   if (ctx.grants) {
     const ok = await ctx.grants.canCurrentUserAccess('plan', row.id, 'read');
     if (ok) return { row, accessMode: 'shared' };
   }
   return null;
+}
+
+async function getAncestorInfo(
+  ctx: Pick<PluginBackendKontext, 'db'>,
+  runbookId: string
+): Promise<{ maxAncestorDepth: number; ancestorIds: Set<string> }> {
+  const ancestorIds = new Set<string>([runbookId]);
+  let maxDepth = 0;
+  let frontier: Array<{ id: string; depth: number }> = [{ id: runbookId, depth: 0 }];
+
+  while (frontier.length > 0) {
+    const ids = frontier.map((f) => f.id);
+    const linkRes = await ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE child_runbook_id = ANY($1::text[])`,
+      [ids]
+    );
+    if (linkRes.rows.length === 0) break;
+    const depthByChild = new Map<string, number>();
+    for (const f of frontier) depthByChild.set(f.id, Math.max(depthByChild.get(f.id) ?? 0, f.depth));
+
+    const nextFrontier: Array<{ id: string; depth: number }> = [];
+    for (const link of linkRes.rows) {
+      const nextDepth = (depthByChild.get(link.child_runbook_id) ?? 0) + 1;
+      if (nextDepth > maxDepth) maxDepth = nextDepth;
+      if (!ancestorIds.has(link.parent_runbook_id) && nextDepth <= 5) {
+        ancestorIds.add(link.parent_runbook_id);
+        nextFrontier.push({ id: link.parent_runbook_id, depth: nextDepth });
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  return { maxAncestorDepth: maxDepth, ancestorIds };
+}
+
+async function getMaxSubtreeDepth(
+  ctx: Pick<PluginBackendKontext, 'db'>,
+  runbookId: string
+): Promise<number> {
+  const visited = new Set<string>([runbookId]);
+  let maxDepth = 0;
+  let frontier: Array<{ id: string; depth: number }> = [{ id: runbookId, depth: 0 }];
+
+  while (frontier.length > 0) {
+    const ids = frontier.map((f) => f.id);
+    const linkRes = await ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE parent_runbook_id = ANY($1::text[])`,
+      [ids]
+    );
+    if (linkRes.rows.length === 0) break;
+    const depthByParent = new Map<string, number>();
+    for (const f of frontier) depthByParent.set(f.id, Math.max(depthByParent.get(f.id) ?? 0, f.depth));
+
+    const nextFrontier: Array<{ id: string; depth: number }> = [];
+    for (const link of linkRes.rows) {
+      const nextDepth = (depthByParent.get(link.parent_runbook_id) ?? 0) + 1;
+      if (nextDepth > maxDepth) maxDepth = nextDepth;
+      if (!visited.has(link.child_runbook_id) && nextDepth <= 5) {
+        visited.add(link.child_runbook_id);
+        nextFrontier.push({ id: link.child_runbook_id, depth: nextDepth });
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  return maxDepth;
+}
+
+async function enrichRunbooksWithHierarchyMeta(
+  ctx: PluginBackendKontext,
+  runbooks: RunbookRecord[],
+  actor: ActorContext
+): Promise<RunbookRecord[]> {
+  if (runbooks.length === 0) return runbooks;
+  const ids = runbooks.map((r) => r.id);
+
+  const [outLinksRes, inLinksRes] = await Promise.all([
+    ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE parent_runbook_id = ANY($1::text[])`,
+      [ids]
+    ),
+    ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE child_runbook_id = ANY($1::text[])`,
+      [ids]
+    ),
+  ]);
+
+  const relatedIds = new Set<string>();
+  for (const l of outLinksRes.rows) relatedIds.add(l.child_runbook_id);
+  for (const l of inLinksRes.rows) relatedIds.add(l.parent_runbook_id);
+
+  const relatedById = new Map<string, RunbookRecord>();
+  if (relatedIds.size > 0) {
+    const relRes = await ctx.db.query<RunbookDbRow>(
+      `SELECT * FROM runbooks WHERE id = ANY($1::text[])`,
+      [Array.from(relatedIds)]
+    );
+    for (const row of relRes.rows) {
+      relatedById.set(row.id, rowToRunbook(row, 'owner'));
+    }
+  }
+
+  // Prüfe, ob Kinder selbst Kinder haben (für Anzeige)
+  const childIds = Array.from(new Set(outLinksRes.rows.map((l) => l.child_runbook_id)));
+  const grandChildParentSet = new Set<string>();
+  if (childIds.length > 0) {
+    const grandRes = await ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE parent_runbook_id = ANY($1::text[])`,
+      [childIds]
+    );
+    for (const gl of grandRes.rows) grandChildParentSet.add(gl.parent_runbook_id);
+  }
+
+  const outByParent = new Map<string, RunbookLinkDbRow[]>();
+  for (const l of outLinksRes.rows) {
+    const arr = outByParent.get(l.parent_runbook_id) ?? [];
+    arr.push(l);
+    outByParent.set(l.parent_runbook_id, arr);
+  }
+
+  const inByChild = new Map<string, RunbookLinkDbRow[]>();
+  for (const l of inLinksRes.rows) {
+    const arr = inByChild.get(l.child_runbook_id) ?? [];
+    arr.push(l);
+    inByChild.set(l.child_runbook_id, arr);
+  }
+
+  return runbooks.map((rb) => {
+    const sched = computeRunbookSchedule(rb);
+    const outLinks = outByParent.get(rb.id) ?? [];
+    const subRunbookSummaries: Record<string, SubRunbookSlotSummary> = {};
+
+    for (const link of outLinks) {
+      const slot = rb.slots.find((s) => s.id === link.parent_slot_id);
+      if (!slot) continue;
+      const childRaw = relatedById.get(link.child_runbook_id);
+      if (!childRaw) continue;
+      const childFiltered = filterRunbookForActor(childRaw, actor);
+      const childSched = computeRunbookSchedule(childFiltered);
+      const slotTiming = sched.bySlotId[slot.id];
+      const budgetMinutes = slotTiming?.effectiveDurationMinutes ?? slot.durationMinutes ?? null;
+      const plannedMinutes = childSched.totalDurationMinutes;
+      const overBudgetMinutes =
+        budgetMinutes !== null && plannedMinutes > budgetMinutes ? plannedMinutes - budgetMinutes : 0;
+      const chk = computeChecklistCounts(childFiltered);
+
+      subRunbookSummaries[slot.id] = {
+        runbookId: childFiltered.id,
+        mode: link.link_mode,
+        title: childFiltered.title,
+        slotCount: childFiltered.slots.length,
+        plannedMinutes,
+        budgetMinutes,
+        overBudgetMinutes,
+        checklistDone: chk.done,
+        checklistTotal: chk.total,
+        delegatedToUserUuid: childFiltered.delegatedToUserUuid ?? null,
+        scopeType: childFiltered.scopeType,
+        hasNestedChildren: grandChildParentSet.has(childFiltered.id),
+      };
+    }
+
+    const inLinks = inByChild.get(rb.id) ?? [];
+    const usedIn: RunbookUsageLink[] = [];
+    for (const link of inLinks) {
+      const parent = relatedById.get(link.parent_runbook_id);
+      if (!parent) continue;
+      const parentSlot = parent.slots.find((s) => s.id === link.parent_slot_id);
+      const parentSched = computeRunbookSchedule(parent);
+      const parentTiming = parentSlot ? parentSched.bySlotId[parentSlot.id] : undefined;
+      usedIn.push({
+        parentRunbookId: parent.id,
+        parentTitle: parent.title,
+        parentScopeType: parent.scopeType,
+        parentScopeId: parent.scopeId,
+        slotId: link.parent_slot_id,
+        slotTitle: parentSlot?.title ?? 'Zeit-Slot',
+        linkMode: link.link_mode,
+        startTime: parentTiming?.startLabel ?? parent.startTime,
+        budgetMinutes: parentTiming?.effectiveDurationMinutes ?? parentSlot?.durationMinutes ?? null,
+      });
+    }
+
+    return {
+      ...rb,
+      usedIn,
+      subRunbookSummaries,
+    };
+  });
+}
+
+async function buildHierarchyTree(
+  ctx: PluginBackendKontext,
+  rootRunbook: RunbookRecord,
+  actor: ActorContext,
+  depth = 0,
+  parentSlotId: string | null = null,
+  parentSlotTitle: string | null = null,
+  linkMode: SubRunbookLinkMode | null = null,
+  inheritedStartTime?: string,
+  budgetMinutes: number | null = null,
+  visited: Set<string> = new Set()
+): Promise<RunbookHierarchyNode> {
+  const effectiveStart = inheritedStartTime ?? rootRunbook.startTime;
+  const filtered = filterRunbookForActor(
+    { ...rootRunbook, startTime: effectiveStart },
+    actor
+  );
+  const sched = computeRunbookSchedule(filtered);
+  const plannedMinutes = sched.totalDurationMinutes;
+  const overBudgetMinutes =
+    budgetMinutes !== null && plannedMinutes > budgetMinutes ? plannedMinutes - budgetMinutes : 0;
+
+  const nextVisited = new Set(visited);
+  nextVisited.add(filtered.id);
+
+  const children: RunbookHierarchyNode[] = [];
+  if (depth < MAX_NESTING_DEPTH) {
+    const linkRes = await ctx.db.query<RunbookLinkDbRow>(
+      `SELECT * FROM runbook_links WHERE parent_runbook_id = $1`,
+      [filtered.id]
+    );
+    const linkBySlot = new Map<string, RunbookLinkDbRow>();
+    for (const l of linkRes.rows) linkBySlot.set(l.parent_slot_id, l);
+
+    const childIds = Array.from(new Set(linkRes.rows.map((l) => l.child_runbook_id))).filter(
+      (id) => !nextVisited.has(id)
+    );
+    const childById = new Map<string, RunbookRecord>();
+    if (childIds.length > 0) {
+      const childRows = await ctx.db.query<RunbookDbRow>(
+        `SELECT * FROM runbooks WHERE id = ANY($1::text[])`,
+        [childIds]
+      );
+      for (const r of childRows.rows) childById.set(r.id, rowToRunbook(r, 'owner'));
+    }
+
+    // Strikte Zero-Leak-Reihenfolge: Nur sichtbare Slots von `filtered` durchlaufen!
+    const orderedSections = [...filtered.sections].sort((a, b) => a.sortOrder - b.sortOrder);
+    for (const sec of orderedSections) {
+      const secSlots = filtered.slots
+        .filter((s) => s.sectionId === sec.id)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      for (const slot of secSlots) {
+        const link = linkBySlot.get(slot.id);
+        if (!link) continue;
+        const child = childById.get(link.child_runbook_id);
+        if (!child || nextVisited.has(child.id)) continue;
+        const slotTiming = sched.bySlotId[slot.id];
+        const childStart = slotTiming?.startLabel ?? effectiveStart;
+        const childBudget = slotTiming?.effectiveDurationMinutes ?? slot.durationMinutes ?? null;
+        const childNode = await buildHierarchyTree(
+          ctx,
+          child,
+          actor,
+          depth + 1,
+          slot.id,
+          slot.title,
+          link.link_mode,
+          childStart,
+          childBudget,
+          nextVisited
+        );
+        children.push(childNode);
+      }
+    }
+  }
+
+  return {
+    runbook: filtered,
+    depth,
+    parentSlotId,
+    parentSlotTitle,
+    linkMode,
+    inheritedStartTime: effectiveStart,
+    budgetMinutes,
+    plannedMinutes,
+    overBudgetMinutes,
+    children,
+  };
 }
 
 /** Lädt ein privates Runbook streng exklusiv für dessen Ersteller (`scope_type='user' AND scope_id=ctx.user.uuid`). */
@@ -567,8 +906,9 @@ async function insertRunbook(
       id, scope_type, scope_id, kind, status, title, subtitle, template_category,
       event_uri, event_snapshot_json, start_time, end_time,
       meta_blocks_json, sections_json, slots_json, couplings_json,
-      created_by, created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+      created_by, created_at, updated_at,
+      parent_runbook_id, parent_slot_id, delegated_to_user_uuid
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
     [
       runbook.id,
       runbook.scopeType,
@@ -589,6 +929,9 @@ async function insertRunbook(
       runbook.createdBy,
       runbook.createdAt,
       runbook.updatedAt,
+      runbook.parentRunbookId ?? null,
+      runbook.parentSlotId ?? null,
+      runbook.delegatedToUserUuid ?? null,
     ]
   );
   return runbook;
@@ -606,6 +949,17 @@ async function listAccessibleRunbooks(ctx: PluginBackendKontext): Promise<Runboo
     byId.set(row.id, filterRunbookForActor(rowToRunbook(row, 'owner'), actor));
   }
 
+  // Delegierte Sub-Runbooks für den angemeldeten Nutzer immer mit einbeziehen (sowohl in /me als auch im Space!)
+  const delRes = await ctx.db.query<RunbookDbRow>(
+    `SELECT * FROM runbooks WHERE delegated_to_user_uuid = $1 ORDER BY updated_at DESC`,
+    [ctx.user.uuid]
+  );
+  for (const row of delRes.rows) {
+    if (!byId.has(row.id)) {
+      byId.set(row.id, filterRunbookForActor(rowToRunbook(row, 'owner'), actor));
+    }
+  }
+
   if (ctx.grants) {
     const grants = await ctx.grants.listAccessibleForCurrentUser('plan');
     const sharedIds = grants.map((g) => g.resourceId).filter((id) => !byId.has(id));
@@ -620,7 +974,7 @@ async function listAccessibleRunbooks(ctx: PluginBackendKontext): Promise<Runboo
     }
   }
 
-  return Array.from(byId.values());
+  return enrichRunbooksWithHierarchyMeta(ctx, Array.from(byId.values()), actor);
 }
 
 async function listCustomBlockDefs(ctx: PluginBackendKontext): Promise<BlockDefinition[]> {
@@ -663,9 +1017,11 @@ async function listPersonalLibrary(ctx: PluginBackendKontext): Promise<PersonalL
     }
   }
 
+  const enrichedDrafts = await enrichRunbooksWithHierarchyMeta(ctx, drafts, buildActor(ctx));
+
   return {
     templates,
-    drafts,
+    drafts: enrichedDrafts,
     blockDefinitions: bdRes.rows.map(rowToBlockDef),
   };
 }
@@ -971,6 +1327,293 @@ export const backendPlugin: SidelineBackendPlugin = {
       return { status: 201, body: { runbook: filterRunbookForActor(created, actor) } };
     }
 
+    // 4b. Rekursiver Hierarchie-Baum für Detail-Ansicht & Ebenen-Export (Zero-Leak je Ebene)
+    const treeMatch = /^\/runbooks\/([a-zA-Z0-9._-]+)\/tree$/.exec(route);
+    if (method === 'GET' && treeMatch) {
+      const rbId = treeMatch[1];
+      let loaded = await loadRunbookRow(ctx, rbId);
+      if (!loaded) {
+        const personal = await loadPersonalRunbookRow(ctx, rbId);
+        if (personal) loaded = { row: personal, accessMode: 'owner' };
+      }
+      if (!loaded) return { status: 404, body: { fehler: 'Runbook nicht gefunden.' } };
+      const root = rowToRunbook(loaded.row, loaded.accessMode);
+      const tree = await buildHierarchyTree(ctx, root, actor, 0);
+      return { status: 200, body: { tree } };
+    }
+
+    // 4c. Sub-Runbook an einen Slot anhängen (Instanz aus Vorlage/Neu oder Live-Verknüpfung eines Entwurfs)
+    const subRunbookMatch = /^\/runbooks\/([a-zA-Z0-9._-]+)\/slots\/([a-zA-Z0-9._-]+)\/sub-runbook$/.exec(route);
+    if (subRunbookMatch) {
+      if (ctx.isReadOnly) return readOnlyAntwort(ctx);
+      const [, parentId, slotId] = subRunbookMatch;
+      const loaded = await loadRunbookRow(ctx, parentId);
+      if (!loaded || loaded.accessMode !== 'owner') {
+        return { status: 404, body: { fehler: 'Eltern-Runbook nicht gefunden oder schreibgeschützt.' } };
+      }
+      const parentRunbook = rowToRunbook(loaded.row, 'owner');
+      const targetSlot = parentRunbook.slots.find((s) => s.id === slotId);
+      if (!targetSlot) {
+        return { status: 404, body: { fehler: 'Zeitslot nicht gefunden.' } };
+      }
+      if (!isRunbookManager(parentRunbook, actor) && !canEditBlock(targetSlot.rules, parentRunbook, actor)) {
+        return { status: 403, body: { fehler: 'Keine Berechtigung zum Einbetten eines Sub-Runbooks in diesen Slot.' } };
+      }
+
+      if (method === 'DELETE') {
+        await ctx.db.query(
+          `DELETE FROM runbook_links WHERE parent_runbook_id = $1 AND parent_slot_id = $2`,
+          [parentId, slotId]
+        );
+        const nextSlots = parentRunbook.slots.map((s) =>
+          s.id === slotId ? { ...s, subRunbook: null } : s
+        );
+        const saved = await saveRunbookStructure(ctx, { ...parentRunbook, slots: nextSlots });
+        const [enriched] = await enrichRunbooksWithHierarchyMeta(ctx, [filterRunbookForActor(saved, actor)], actor);
+        return { status: 200, body: { runbook: enriched } };
+      }
+
+      if (method === 'POST') {
+        const source =
+          body.source === 'template' || body.source === 'draft' ? body.source : 'blank';
+        const delegatedToUserUuid =
+          typeof body.delegatedToUserUuid === 'string' && body.delegatedToUserUuid.trim()
+            ? sanitizeText(body.delegatedToUserUuid, 80)
+            : null;
+        const parentSchedule = computeRunbookSchedule(parentRunbook);
+        const slotTiming = parentSchedule.bySlotId[slotId];
+        const inheritedStart = slotTiming?.startLabel ?? parentRunbook.startTime;
+        const inheritedEnd =
+          slotTiming?.endLabel && parseTimeToMinutes(slotTiming.endLabel) !== null
+            ? slotTiming.endLabel
+            : null;
+
+        const { maxAncestorDepth, ancestorIds } = await getAncestorInfo(ctx, parentId);
+        if (maxAncestorDepth >= MAX_NESTING_DEPTH) {
+          return {
+            status: 400,
+            body: {
+              fehler: 'Maximale Verschachtelungstiefe von 3 Ebenen (Hauptplan → Gruppe → Station) erreicht.',
+              code: 'MAX_NESTING_DEPTH',
+            },
+          };
+        }
+
+        const now = new Date().toISOString();
+        let childRunbook: RunbookRecord;
+        let linkMode: SubRunbookLinkMode;
+
+        if (source === 'draft') {
+          const draftId = typeof body.draftId === 'string' ? body.draftId : '';
+          if (!draftId) {
+            return { status: 400, body: { fehler: 'Entwurfs-ID erforderlich.' } };
+          }
+          if (draftId === parentId || ancestorIds.has(draftId)) {
+            return {
+              status: 400,
+              body: {
+                fehler: 'Zyklische Sub-Runbook-Verknüpfung erkannt und abgewiesen.',
+                code: 'SUB_RUNBOOK_CYCLE',
+              },
+            };
+          }
+          const activeDraft = await loadRunbookRow(ctx, draftId);
+          const personalDraft = !activeDraft ? await loadPersonalRunbookRow(ctx, draftId) : null;
+          const draftRow =
+            activeDraft?.row ??
+            (personalDraft && personalDraft.kind !== 'template' ? personalDraft : null);
+          if (!draftRow || draftRow.kind === 'template') {
+            return { status: 404, body: { fehler: 'Entwurf nicht gefunden.' } };
+          }
+          const childSubtreeDepth = await getMaxSubtreeDepth(ctx, draftRow.id);
+          if (maxAncestorDepth + 1 + childSubtreeDepth > MAX_NESTING_DEPTH) {
+            return {
+              status: 400,
+              body: {
+                fehler: 'Verknüpfung würde die maximale Tiefe von 3 Ebenen überschreiten.',
+                code: 'MAX_NESTING_DEPTH',
+              },
+            };
+          }
+          childRunbook = rowToRunbook(draftRow, 'owner');
+          linkMode = 'linked_draft';
+        } else {
+          // Vorlage oder leer delegiert -> neue eigenständige Sub-Runbook-Instanz!
+          // Ist eine zuständige Person gesetzt, erscheint die Instanz direkt in deren persönlichem Bereich.
+          const targetChildScopeType: 'user' | 'space' = delegatedToUserUuid ? 'user' : scopeType;
+          const targetChildScopeId = delegatedToUserUuid ?? scopeId;
+          const newId = `rb_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+          const customTitle = sanitizeText(body.title, 120) || targetSlot.title;
+
+          if (source === 'template') {
+            const templateId = typeof body.templateId === 'string' ? body.templateId : '';
+            const activeTpl = templateId ? await loadRunbookRow(ctx, templateId) : null;
+            const personalTpl = !activeTpl && templateId ? await loadPersonalRunbookRow(ctx, templateId) : null;
+            const tplRow =
+              activeTpl?.row ?? (personalTpl && personalTpl.kind === 'template' ? personalTpl : null);
+            if (!tplRow) {
+              return { status: 404, body: { fehler: 'Vorlage nicht gefunden.' } };
+            }
+            const tpl = rowToRunbook(tplRow, 'owner');
+            const remapped = remapStructureIds(
+              newId,
+              tpl.metaBlocks,
+              tpl.sections,
+              tpl.slots,
+              tpl.couplings
+            );
+            await ensureReferencedBlockDefsInScope(
+              ctx,
+              tpl.scopeType,
+              tpl.scopeId,
+              targetChildScopeType,
+              targetChildScopeId,
+              tpl
+            );
+            childRunbook = {
+              id: newId,
+              uri: buildRunbookUri(newId),
+              scopeType: targetChildScopeType,
+              scopeId: targetChildScopeId,
+              kind: 'draft',
+              status: 'draft',
+              title: customTitle || tpl.title,
+              subtitle: tpl.subtitle || `Unter-Runbook aus ${parentRunbook.title}`,
+              templateCategory: tpl.templateCategory,
+              eventUri: null,
+              eventSnapshot: null,
+              startTime: inheritedStart,
+              endTime: inheritedEnd,
+              ...remapped,
+              createdBy: ctx.user.uuid,
+              createdAt: now,
+              updatedAt: now,
+              accessMode: 'owner',
+              parentRunbookId: parentId,
+              parentSlotId: slotId,
+              delegatedToUserUuid,
+            };
+          } else {
+            const starterSecId = createId('sec');
+            childRunbook = {
+              id: newId,
+              uri: buildRunbookUri(newId),
+              scopeType: targetChildScopeType,
+              scopeId: targetChildScopeId,
+              kind: 'draft',
+              status: 'draft',
+              title: customTitle,
+              subtitle: `Delegierter Bereich aus ${parentRunbook.title}`,
+              templateCategory: parentRunbook.templateCategory,
+              eventUri: null,
+              eventSnapshot: null,
+              startTime: inheritedStart,
+              endTime: inheritedEnd,
+              metaBlocks: [],
+              sections: [
+                {
+                  id: starterSecId,
+                  runbookId: newId,
+                  title: 'Ablauf',
+                  layout: 'full',
+                  sortOrder: 0,
+                  tracks: [],
+                },
+              ],
+              slots: [
+                {
+                  id: createId('slot'),
+                  runbookId: newId,
+                  sectionId: starterSecId,
+                  trackId: 'shared',
+                  mergeTrackIds: [],
+                  blockTypeSlug: 'standard_slot',
+                  title: 'Erste Einheit',
+                  sortOrder: 0,
+                  durationMode: 'fixed_duration',
+                  durationMinutes: Math.min(15, slotTiming?.effectiveDurationMinutes ?? 15),
+                  fixedStartTime: null,
+                  payload: { richtext: '' },
+                  rules: createDefaultRules(),
+                  attachments: [],
+                },
+              ],
+              couplings: [],
+              createdBy: ctx.user.uuid,
+              createdAt: now,
+              updatedAt: now,
+              accessMode: 'owner',
+              parentRunbookId: parentId,
+              parentSlotId: slotId,
+              delegatedToUserUuid,
+            };
+          }
+          await insertRunbook(ctx, childRunbook);
+          linkMode = 'instance';
+        }
+
+        // Link in runbook_links speichern (UPSERT je parent_runbook_id + parent_slot_id)
+        const linkId = createId('rbl');
+        await ctx.db.query(
+          `INSERT INTO runbook_links (
+            id, parent_runbook_id, parent_slot_id, child_runbook_id, link_mode, created_by, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+          ON CONFLICT (parent_runbook_id, parent_slot_id) DO UPDATE SET
+            child_runbook_id = EXCLUDED.child_runbook_id,
+            link_mode = EXCLUDED.link_mode,
+            created_by = EXCLUDED.created_by,
+            created_at = EXCLUDED.created_at`,
+          [linkId, parentId, slotId, childRunbook.id, linkMode, ctx.user.uuid, now]
+        );
+
+        // Eltern-Slot aktualisieren (inkl. automatischem Verantwortlich/Schreibrecht bei Delegation)
+        const effectiveDelegate =
+          delegatedToUserUuid ??
+          (linkMode === 'linked_draft' && childRunbook.scopeType === 'user'
+            ? childRunbook.scopeId
+            : null);
+
+        const nextSlots = parentRunbook.slots.map((s) => {
+          if (s.id !== slotId) return s;
+          const nextRules = structuredClone(s.rules);
+          if (effectiveDelegate) {
+            if (!nextRules.responsibleFor.userUuids.includes(effectiveDelegate)) {
+              nextRules.responsibleFor.userUuids.push(effectiveDelegate);
+            }
+            if (!nextRules.editableBy.userUuids.includes(effectiveDelegate)) {
+              nextRules.editableBy.userUuids.push(effectiveDelegate);
+            }
+          }
+          return {
+            ...s,
+            rules: nextRules,
+            subRunbook: {
+              runbookId: childRunbook.id,
+              mode: linkMode,
+              delegatedToUserUuid: effectiveDelegate,
+              titleSnapshot: childRunbook.title,
+            },
+          };
+        });
+
+        const savedParent = await saveRunbookStructure(ctx, { ...parentRunbook, slots: nextSlots });
+        const [enrichedParent] = await enrichRunbooksWithHierarchyMeta(
+          ctx,
+          [filterRunbookForActor(savedParent, actor)],
+          actor
+        );
+        emitMetric(ctx, linkMode === 'linked_draft' ? 'runbook.sub_draft_linked' : 'runbook.sub_instance_created');
+        return {
+          status: 201,
+          body: {
+            runbook: enrichedParent,
+            subRunbook: filterRunbookForActor(childRunbook, actor),
+            linkMode,
+          },
+        };
+      }
+    }
+
     // 5. Einzelnes Runbook lesen / aktualisieren / löschen
     const singleRunbookMatch = /^\/runbooks\/([a-zA-Z0-9._-]+)$/.exec(route);
     if (singleRunbookMatch) {
@@ -984,7 +1627,12 @@ export const backendPlugin: SidelineBackendPlugin = {
       const fullRunbook = rowToRunbook(loaded.row, loaded.accessMode);
 
       if (method === 'GET') {
-        return { status: 200, body: { runbook: filterRunbookForActor(fullRunbook, actor) } };
+        const [enriched] = await enrichRunbooksWithHierarchyMeta(
+          ctx,
+          [filterRunbookForActor(fullRunbook, actor)],
+          actor
+        );
+        return { status: 200, body: { runbook: enriched } };
       }
 
       if (ctx.isReadOnly) return readOnlyAntwort(ctx);
@@ -996,6 +1644,10 @@ export const backendPlugin: SidelineBackendPlugin = {
         if (!isRunbookManager(fullRunbook, actor)) {
           return { status: 403, body: { fehler: 'Nur Planungsverantwortliche dürfen Runbooks löschen.' } };
         }
+        await ctx.db.query(
+          `DELETE FROM runbook_links WHERE parent_runbook_id = $1 OR child_runbook_id = $1`,
+          [rbId]
+        );
         await ctx.db.query(`DELETE FROM runbooks WHERE id = $1`, [rbId]);
         emitMetric(ctx, 'runbook.deleted');
         return { status: 200, body: { deleted: true, id: rbId } };
@@ -1097,7 +1749,12 @@ export const backendPlugin: SidelineBackendPlugin = {
         }
 
         const saved = await saveRunbookStructure(ctx, updated);
-        return { status: 200, body: { runbook: filterRunbookForActor(saved, actor) } };
+        const [enriched] = await enrichRunbooksWithHierarchyMeta(
+          ctx,
+          [filterRunbookForActor(saved, actor)],
+          actor
+        );
+        return { status: 200, body: { runbook: enriched } };
       }
     }
 
@@ -1153,7 +1810,12 @@ export const backendPlugin: SidelineBackendPlugin = {
 
       const nextSlots = fullRunbook.slots.map((s) => (s.id === slotId ? updatedSlot : s));
       const saved = await saveRunbookStructure(ctx, { ...fullRunbook, slots: nextSlots });
-      return { status: 200, body: { runbook: filterRunbookForActor(saved, actor) } };
+      const [enriched] = await enrichRunbooksWithHierarchyMeta(
+        ctx,
+        [filterRunbookForActor(saved, actor)],
+        actor
+      );
+      return { status: 200, body: { runbook: enriched } };
     }
 
     // 7. Granulares Meta-Block-Update (inkl. Checklisten-Toggle für delegierte Betreuer!)

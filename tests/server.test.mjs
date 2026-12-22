@@ -529,3 +529,198 @@ test('Backend Optionale Termin-Verknüpfung (eventUri attach/detach per PATCH)',
   assert.equal(detachRes.body.runbook.eventUri, null);
 });
 
+test('Backend Unter-Runbooks: Delegation aus Vorlage in persönlichen Bereich & Live-Verknüpfung inkl. Budget-Überziehung', async () => {
+  const { backendPlugin, createInMemoryRunbookDb } = await loadBundledServerAndDb();
+  const db = createInMemoryRunbookDb(true);
+  const hcSpaceCtx = makeCtx(db);
+
+  const ocPersonalCtx = makeCtx(db, {
+    activeScope: { type: 'user', id: 'user-oc' },
+    space: null,
+    effectiveRole: null,
+    user: {
+      uuid: 'user-oc',
+      benutzername: 'oc',
+      vollerName: 'Coach Klein',
+      email: 'oc@lions.example',
+      status: 'ACTIVE',
+      preferredLocale: 'de',
+    },
+    userTags: ['Offense'],
+  });
+
+  // 1. Seed-Delegation: rb_sub_offense_indy ist bereits an slot_off_1 gekoppelt und erscheint in user-oc /me
+  const ocBoot = await backendPlugin.handleRequest(
+    { method: 'GET', path: '/bootstrap', query: {}, headers: {} },
+    ocPersonalCtx
+  );
+  assert.equal(ocBoot.status, 200);
+  const seededSub = ocBoot.body.runbooks.find((r) => r.id === 'rb_sub_offense_indy');
+  assert.ok(seededSub, 'Delegiertes Unter-Runbook muss im persönlichen Bereich von Coach Klein auftauchen');
+  assert.equal(seededSub.usedIn?.length, 1);
+  assert.equal(seededSub.usedIn[0].parentRunbookId, 'rb_training_w12');
+  assert.equal(seededSub.usedIn[0].budgetMinutes, 10);
+
+  // 2. Delegation aus Vorlage auf slot_def_1 an user-dc -> neue Instanz direkt im persönlichen Bereich von user-dc
+  const attachTplRes = await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/runbooks/rb_training_w12/slots/slot_def_1/sub-runbook',
+      query: {},
+      headers: {},
+      body: {
+        source: 'template',
+        templateId: 'tpl_standard_training',
+        title: 'Defense Indy Detail',
+        delegatedToUserUuid: 'user-dc',
+      },
+    },
+    hcSpaceCtx
+  );
+  assert.equal(attachTplRes.status, 201);
+  assert.equal(attachTplRes.body.linkMode, 'instance');
+  assert.equal(attachTplRes.body.subRunbook.scopeType, 'user');
+  assert.equal(attachTplRes.body.subRunbook.scopeId, 'user-dc');
+  assert.equal(attachTplRes.body.subRunbook.delegatedToUserUuid, 'user-dc');
+  assert.ok(attachTplRes.body.runbook.subRunbookSummaries?.slot_def_1);
+
+  // 3. Live-Verknüpfung eines eigenen persönlichen Entwurfs auf slot_warm -> Änderungen spiegeln sich sofort inkl. Budget-Warnung!
+  const attachDraftRes = await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/runbooks/rb_training_w12/slots/slot_warm/sub-runbook',
+      query: {},
+      headers: {},
+      body: {
+        source: 'draft',
+        draftId: 'rb_private_hc_camp',
+      },
+    },
+    hcSpaceCtx
+  );
+  assert.equal(attachDraftRes.status, 201);
+  assert.equal(attachDraftRes.body.linkMode, 'linked_draft');
+  assert.equal(attachDraftRes.body.subRunbook.id, 'rb_private_hc_camp');
+
+  // Bearbeite den persönlichen Entwurf in /me so, dass er das 15-Min-Budget von slot_warm überzieht (25 Min)
+  const hcPersonalCtx = makeCtx(db, {
+    activeScope: { type: 'user', id: 'user-hc' },
+    space: null,
+    effectiveRole: null,
+  });
+  const patchDraftRes = await backendPlugin.handleRequest(
+    {
+      method: 'PATCH',
+      path: '/runbooks/rb_private_hc_camp/slots/slot_pc_1',
+      query: {},
+      headers: {},
+      body: { durationMinutes: 25 },
+    },
+    hcPersonalCtx
+  );
+  assert.equal(patchDraftRes.status, 200);
+  assert.equal(patchDraftRes.body.runbook.usedIn?.length, 1);
+
+  // Eltern-Runbook zeigt die Überziehung (+10 Min) sofort live in subRunbookSummaries
+  const parentAfter = await backendPlugin.handleRequest(
+    { method: 'GET', path: '/runbooks/rb_training_w12', query: {}, headers: {} },
+    hcSpaceCtx
+  );
+  assert.equal(parentAfter.status, 200);
+  const warmSummary = parentAfter.body.runbook.subRunbookSummaries?.slot_warm;
+  assert.equal(warmSummary.plannedMinutes, 25);
+  assert.equal(warmSummary.budgetMinutes, 15);
+  assert.equal(warmSummary.overBudgetMinutes, 10);
+});
+
+test('Backend Unter-Runbooks: Max-3-Ebenen-Limit, Zyklusschutz & Zero-Leak in GET /tree', async () => {
+  const { backendPlugin, createInMemoryRunbookDb } = await loadBundledServerAndDb();
+  const db = createInMemoryRunbookDb(true);
+  const hcSpaceCtx = makeCtx(db);
+
+  // Ebene 0 (rb_training_w12) -> Ebene 1 (rb_sub_offense_indy) -> Ebene 2 (Station) erlaubt!
+  const lvl2Res = await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/runbooks/rb_sub_offense_indy/slots/slot_sub_off_1/sub-runbook',
+      query: {},
+      headers: {},
+      body: { source: 'blank', title: 'WR Release Station (Ebene 2)' },
+    },
+    hcSpaceCtx
+  );
+  assert.equal(lvl2Res.status, 201);
+  const lvl2Id = lvl2Res.body.subRunbook.id;
+  const lvl2SlotId = lvl2Res.body.subRunbook.slots[0].id;
+
+  // Ebene 2 -> Ebene 3 muss mit 400 MAX_NESTING_DEPTH abgelehnt werden!
+  const lvl3Denied = await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: `/runbooks/${lvl2Id}/slots/${lvl2SlotId}/sub-runbook`,
+      query: {},
+      headers: {},
+      body: { source: 'blank', title: 'Verbotene Ebene 3' },
+    },
+    hcSpaceCtx
+  );
+  assert.equal(lvl3Denied.status, 400);
+  assert.equal(lvl3Denied.body.code, 'MAX_NESTING_DEPTH');
+
+  // Zyklusschutz: Ebene 1 darf nicht ihren eigenen Elternplan verknüpfen -> 400 SUB_RUNBOOK_CYCLE
+  const cycleDenied = await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/runbooks/rb_sub_offense_indy/slots/slot_sub_off_2/sub-runbook',
+      query: {},
+      headers: {},
+      body: { source: 'draft', draftId: 'rb_training_w12' },
+    },
+    hcSpaceCtx
+  );
+  assert.equal(cycleDenied.status, 400);
+  assert.equal(cycleDenied.body.code, 'SUB_RUNBOOK_CYCLE');
+
+  // Defense-Sub-Runbook anlegen und Zero-Leak in GET /tree für Offense-MEMBER prüfen
+  await backendPlugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/runbooks/rb_training_w12/slots/slot_def_1/sub-runbook',
+      query: {},
+      headers: {},
+      body: { source: 'blank', title: 'Geheime Defense-Details' },
+    },
+    hcSpaceCtx
+  );
+
+  const memberCtx = makeCtx(db, {
+    effectiveRole: 'MEMBER',
+    user: {
+      uuid: 'user-player',
+      benutzername: 'player',
+      vollerName: 'Lukas Meyer',
+      email: 'player@lions.example',
+      status: 'ACTIVE',
+      preferredLocale: 'de',
+    },
+    userTags: ['Offense'],
+  });
+
+  const treeRes = await backendPlugin.handleRequest(
+    { method: 'GET', path: '/runbooks/rb_training_w12/tree', query: {}, headers: {} },
+    memberCtx
+  );
+  assert.equal(treeRes.status, 200);
+  const tree = treeRes.body.tree;
+  // Offense-Unter-Runbook (Ebene 1) + Station (Ebene 2) sind sichtbar
+  const offChild = tree.children.find((c) => c.runbook.id === 'rb_sub_offense_indy');
+  assert.ok(offChild, 'Sichtbares Offense-Unter-Runbook muss im Baum enthalten sein');
+  assert.equal(offChild.children.length, 1);
+  // Verborgenes Defense-Unter-Runbook darf für Offense-MEMBER niemals im Baum erscheinen!
+  assert.equal(
+    tree.children.some((c) => c.runbook.title.includes('Geheime Defense-Details')),
+    false
+  );
+});
+
+

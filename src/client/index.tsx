@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRightLeft,
+  Calendar,
   FilePlus2,
   FolderInput,
   Layers,
@@ -11,6 +13,7 @@ import {
   Plus,
   Search,
   Trash2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {
@@ -24,17 +27,23 @@ import { computeRunbookSchedule } from '../domain/timing';
 import type {
   BlockDefinition,
   CouplingMode,
+  ExportLevelSelection,
   PersonalLibraryData,
+  RunbookHierarchyNode,
   RunbookKind,
   RunbookRecord,
+  SubRunbookSlotSummary,
+  TimelineSlot,
   TransferItemType,
 } from '../domain/types';
 import { runbookApi } from './api';
 import { BlockDesignerModal } from './components/BlockDesignerModal';
 import { renderBlockIcon, type AvailableMemberOption } from './components/BlockRenderer';
 import { ImportExportMenu } from './components/ImportExportMenu';
-import { RunbookEditor } from './components/RunbookEditor';
+import { PrintHierarchyView } from './components/PrintHierarchyView';
+import { RunbookEditor, type BreadcrumbEntry } from './components/RunbookEditor';
 import { RunbookEntityEmbed } from './components/RunbookEntityEmbed';
+import type { SubRunbookAttachPayload } from './components/SubRunbookModal';
 
 const DEFAULT_TAGS = ['Offense', 'Defense', 'Linemen', 'Special Teams', 'Athletik', 'Betreuer'];
 
@@ -97,16 +106,32 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
   const [personalLibrary, setPersonalLibrary] =
     useState<PersonalLibraryData>(EMPTY_PERSONAL_LIBRARY);
   const [selectedRunbookId, setSelectedRunbookId] = useState<string | null>(null);
+  const [activeRunbookOverride, setActiveRunbookOverride] = useState<RunbookRecord | null>(null);
+  const [breadcrumbStack, setBreadcrumbStack] = useState<BreadcrumbEntry[]>([]);
   const [selectedBlockDef, setSelectedBlockDef] = useState<BlockDefinition | null>(null);
   const [designerDraft, setDesignerDraft] = useState<Partial<BlockDefinition> | null | undefined>(
     undefined
   );
   const [searchQuery, setSearchQuery] = useState('');
+  const [listFilter, setListFilter] = useState<
+    'all' | 'delegated' | 'with_event' | 'in_use' | 'unlinked'
+  >('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [transferDialog, setTransferDialog] = useState<TransferDialogState | null>(null);
   const [transferTargetSpaceId, setTransferTargetSpaceId] = useState<string>('');
   const [transferBusy, setTransferBusy] = useState(false);
   const [quickCreateTitle, setQuickCreateTitle] = useState('');
+  const [exportConfiguratorOpen, setExportConfiguratorOpen] = useState(false);
+  const [printPayload, setPrintPayload] = useState<{
+    tree: RunbookHierarchyNode;
+    selection: ExportLevelSelection;
+  } | null>(null);
+
+  useEffect(() => {
+    const clearPrint = () => setPrintPayload(null);
+    window.addEventListener('afterprint', clearPrint);
+    return () => window.removeEventListener('afterprint', clearPrint);
+  }, []);
 
   const isSpaceScope = ctx.activeScope.type === 'space';
   const canPublishToCurrentSpace =
@@ -169,6 +194,8 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
       view === 'new'
     ) {
       setSelectedRunbookId(null);
+      setActiveRunbookOverride(null);
+      setBreadcrumbStack([]);
     }
   }, [ctx.activeView]);
 
@@ -202,12 +229,16 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
     [ctx]
   );
 
-  const activeRunbook = useMemo(
-    () => runbooks.find((r) => r.id === selectedRunbookId) ?? null,
-    [runbooks, selectedRunbookId]
-  );
+  const activeRunbook = useMemo(() => {
+    if (!selectedRunbookId) return null;
+    if (activeRunbookOverride && activeRunbookOverride.id === selectedRunbookId) {
+      return activeRunbookOverride;
+    }
+    return runbooks.find((r) => r.id === selectedRunbookId) ?? null;
+  }, [runbooks, selectedRunbookId, activeRunbookOverride]);
 
   const templates = useMemo(() => runbooks.filter((r) => r.kind === 'template'), [runbooks]);
+  const spaceDrafts = useMemo(() => runbooks.filter((r) => r.kind === 'draft'), [runbooks]);
 
   const activeTab = useMemo<'overview' | 'drafts' | 'templates' | 'blocks' | 'new'>(() => {
     const v = ctx.activeView.replace(/^\/+/, '');
@@ -218,12 +249,30 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
     return 'overview';
   }, [ctx.activeView]);
 
+  const isDelegatedToCurrentUser = useCallback(
+    (rb: RunbookRecord) =>
+      rb.delegatedToUserUuid === ctx.user.uuid ||
+      Boolean(rb.parentRunbookId && rb.scopeType === 'user' && rb.scopeId === ctx.user.uuid),
+    [ctx.user.uuid]
+  );
+
   const filteredList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return runbooks.filter((rb) => {
       if (activeTab === 'drafts' && rb.kind !== 'draft') return false;
       if (activeTab === 'templates' && rb.kind !== 'template') return false;
       if (activeTab === 'overview' && rb.kind === 'template') return false;
+
+      if (activeTab === 'overview' || activeTab === 'drafts') {
+        const usedCount = rb.usedIn?.length ?? 0;
+        if (listFilter === 'delegated' && !isDelegatedToCurrentUser(rb)) return false;
+        if (listFilter === 'with_event' && !rb.eventUri) return false;
+        if (listFilter === 'in_use' && usedCount === 0 && !rb.parentRunbookId) return false;
+        if (listFilter === 'unlinked' && (Boolean(rb.eventUri) || usedCount > 0 || Boolean(rb.parentRunbookId))) {
+          return false;
+        }
+      }
+
       if (!q) return true;
       return (
         rb.title.toLowerCase().includes(q) ||
@@ -231,7 +280,7 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
         rb.templateCategory.toLowerCase().includes(q)
       );
     });
-  }, [runbooks, activeTab, searchQuery]);
+  }, [runbooks, activeTab, searchQuery, listFilter, isDelegatedToCurrentUser]);
 
   const filteredPersonalTemplates = useMemo(() => {
     if (!isSpaceScope) return [];
@@ -258,7 +307,87 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
   }, [isSpaceScope, personalLibrary.drafts, searchQuery]);
 
   const replaceRunbookInState = (updated: RunbookRecord) => {
-    setRunbooks((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    setRunbooks((prev) =>
+      prev.some((r) => r.id === updated.id)
+        ? prev.map((r) => (r.id === updated.id ? updated : r))
+        : prev
+    );
+    setActiveRunbookOverride((curr) => (curr && curr.id === updated.id ? updated : curr));
+  };
+
+  const handleOpenSubRunbook = async (slot: TimelineSlot, summary?: SubRunbookSlotSummary) => {
+    if (!activeRunbook || !slot.subRunbook) return;
+    const childId = slot.subRunbook.runbookId;
+    const parentSchedule = computeRunbookSchedule(activeRunbook);
+    const slotTiming = parentSchedule.bySlotId[slot.id];
+
+    try {
+      const res = await runbookApi.getRunbook(ctx, childId);
+      setBreadcrumbStack((prev) => [
+        ...prev,
+        {
+          id: activeRunbook.id,
+          title: activeRunbook.title,
+          slotId: slot.id,
+          slotTitle: slot.title,
+          startTime: slotTiming?.startLabel ?? activeRunbook.startTime,
+          budgetMinutes:
+            summary?.budgetMinutes ??
+            slotTiming?.effectiveDurationMinutes ??
+            slot.durationMinutes ??
+            null,
+        },
+      ]);
+      setActiveRunbookOverride(res.runbook);
+      setSelectedRunbookId(res.runbook.id);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unter-Runbook konnte nicht geöffnet werden.'
+      );
+    }
+  };
+
+  const handleNavigateBreadcrumb = async (index: number) => {
+    const target = breadcrumbStack[index];
+    if (!target) return;
+    setBreadcrumbStack((prev) => prev.slice(0, index));
+    try {
+      const res = await runbookApi.getRunbook(ctx, target.id);
+      replaceRunbookInState(res.runbook);
+      setActiveRunbookOverride(res.runbook);
+      setSelectedRunbookId(res.runbook.id);
+      void loadData();
+    } catch {
+      setActiveRunbookOverride(null);
+      setSelectedRunbookId(target.id);
+      void loadData();
+    }
+  };
+
+  const handleAttachSubRunbook = async (slotId: string, payload: SubRunbookAttachPayload) => {
+    if (!activeRunbook) return;
+    const res = await runbookApi.attachSubRunbook(ctx, activeRunbook.id, slotId, payload);
+    replaceRunbookInState(res.runbook);
+    void loadData();
+    showNotice(
+      res.linkMode === 'linked_draft'
+        ? `Entwurf „${res.subRunbook.title}“ live verknüpft.`
+        : payload.delegatedToUserUuid
+          ? `Unter-Runbook „${res.subRunbook.title}“ angelegt und delegiert.`
+          : `Unter-Runbook „${res.subRunbook.title}“ angelegt.`
+    );
+  };
+
+  const handleDetachSubRunbook = async (slotId: string) => {
+    if (!activeRunbook) return;
+    try {
+      const res = await runbookApi.detachSubRunbook(ctx, activeRunbook.id, slotId);
+      replaceRunbookInState(res.runbook);
+      void loadData();
+      showNotice('Verknüpfung zum Unter-Runbook gelöst.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unter-Runbook konnte nicht gelöst werden.');
+    }
   };
 
   const handleCreateRunbook = async (
@@ -462,7 +591,20 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
     : null;
 
   return (
-    <div className="sl-runbook-scope w-full space-y-6">
+    <div
+      className={`sl-runbook-scope w-full space-y-6 ${
+        printPayload ? 'sl-rb-has-custom-print' : ''
+      }`}
+    >
+      {/* Dedizierte mehrstufige Druckansicht (nur beim Browser-Druck sichtbar) */}
+      {printPayload && (
+        <PrintHierarchyView
+          tree={printPayload.tree}
+          selection={printPayload.selection}
+          memberNamesByUuid={memberNamesByUuid}
+        />
+      )}
+
       {/* Einheitlicher Kopf über alle Ansichten (inkl. Import/Export-Menü) */}
       <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-sl-border sl-rb-no-print">
         <div className="flex items-center gap-3 min-w-0">
@@ -471,7 +613,10 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
               type="button"
               onClick={() => {
                 setSelectedRunbookId(null);
+                setActiveRunbookOverride(null);
+                setBreadcrumbStack([]);
                 ctx.navigateToView('');
+                void loadData();
               }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface text-sl-heading hover:bg-sl-surface-2 whitespace-nowrap shrink-0"
             >
@@ -534,6 +679,9 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
             allRunbooks={runbooks}
             customBlockDefs={customBlockDefs}
             availableTags={availableTags}
+            externalConfiguratorOpen={exportConfiguratorOpen}
+            onCloseExternalConfigurator={() => setExportConfiguratorOpen(false)}
+            onPreparePrintTree={setPrintPayload}
             onImported={loadData}
             onNotice={showNotice}
           />
@@ -591,24 +739,35 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
         </div>
       ) : activeRunbook ? (
         /* Editor-Ansicht */
-        <RunbookEditor
-          ctx={ctx}
-          runbook={activeRunbook}
-          templates={templates}
-          personalTemplates={isSpaceScope ? personalLibrary.templates : []}
-          allBlockDefs={allBlockDefs}
-          availableTags={availableTags}
-          availableMembers={availableMembers}
-          memberNamesByUuid={memberNamesByUuid}
-          onUpdateRunbook={handleUpdateRunbook}
-          onPatchSlot={handlePatchSlot}
-          onPatchMetaBlock={handlePatchMetaBlock}
-          onAddCoupling={handleAddCoupling}
-          onRemoveCoupling={handleRemoveCoupling}
-          onSaveAsTemplate={handleSaveAsTemplate}
-          onApplyTemplate={handleApplyTemplate}
-          onOpenBlockDesignerFromExisting={(draft) => setDesignerDraft(draft)}
-        />
+        <div className="sl-rb-screen-editor">
+          <RunbookEditor
+            ctx={ctx}
+            runbook={activeRunbook}
+            breadcrumbStack={breadcrumbStack}
+            currentDepth={breadcrumbStack.length}
+            templates={templates}
+            personalTemplates={isSpaceScope ? personalLibrary.templates : []}
+            drafts={spaceDrafts}
+            personalDrafts={isSpaceScope ? personalLibrary.drafts : []}
+            allBlockDefs={allBlockDefs}
+            availableTags={availableTags}
+            availableMembers={availableMembers}
+            memberNamesByUuid={memberNamesByUuid}
+            onUpdateRunbook={handleUpdateRunbook}
+            onPatchSlot={handlePatchSlot}
+            onPatchMetaBlock={handlePatchMetaBlock}
+            onAddCoupling={handleAddCoupling}
+            onRemoveCoupling={handleRemoveCoupling}
+            onSaveAsTemplate={handleSaveAsTemplate}
+            onApplyTemplate={handleApplyTemplate}
+            onOpenBlockDesignerFromExisting={(draft) => setDesignerDraft(draft)}
+            onAttachSubRunbook={handleAttachSubRunbook}
+            onDetachSubRunbook={handleDetachSubRunbook}
+            onOpenSubRunbook={(slot, summary) => void handleOpenSubRunbook(slot, summary)}
+            onNavigateBreadcrumb={(idx) => void handleNavigateBreadcrumb(idx)}
+            onOpenExportConfigurator={() => setExportConfiguratorOpen(true)}
+          />
+        </div>
       ) : activeTab === 'new' ? (
         /* QuickCreate-Ansicht (`quickCreate.routeSegment: "new"`) */
         <div className="sl-rb-surface p-6 space-y-6 max-w-4xl">
@@ -986,16 +1145,46 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
         <div className="space-y-6">
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-sl-muted absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Runbooks oder Kategorie durchsuchen …"
-                  className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-sl-border bg-sl-surface text-sl-text"
-                />
+              <div className="flex flex-wrap items-center gap-2.5 flex-1">
+                <div className="relative w-full sm:w-72">
+                  <Search className="w-4 h-4 text-sl-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Runbooks oder Kategorie durchsuchen …"
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-sl-border bg-sl-surface text-sl-text"
+                  />
+                </div>
+
+                {(activeTab === 'overview' || activeTab === 'drafts') && (
+                  <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-sl-surface-2 border border-sl-border">
+                    {(
+                      [
+                        { id: 'all', label: 'Alle' },
+                        { id: 'delegated', label: 'Mir delegiert' },
+                        { id: 'with_event', label: 'Mit Termin' },
+                        { id: 'in_use', label: 'In Verwendung' },
+                        { id: 'unlinked', label: 'Unverknüpft' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setListFilter(f.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 sl-rb-transition ${
+                          listFilter === f.id
+                            ? 'bg-sl-surface text-sl-heading shadow-xs'
+                            : 'text-sl-muted hover:text-sl-heading'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
+
               <span className="text-xs text-sl-muted sl-rb-mono">
                 {filteredList.length} Einträge
               </span>
@@ -1016,11 +1205,23 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
                 {filteredList.map((rb) => {
                   const sched = computeRunbookSchedule(rb);
                   const coupledCount = rb.couplings.length;
-                  const isTransferable = rb.kind === 'template' || (rb.kind === 'draft' && !rb.eventUri);
+                  const subSummaries = rb.subRunbookSummaries
+                    ? Object.values(rb.subRunbookSummaries)
+                    : [];
+                  const overBudgetCount = subSummaries.filter((s) => s.overBudgetMinutes > 0).length;
+                  const usedIn = rb.usedIn ?? [];
+                  const isDelegatedMine = isDelegatedToCurrentUser(rb);
+                  const isTransferable =
+                    rb.kind === 'template' || (rb.kind === 'draft' && !rb.eventUri && !rb.parentRunbookId);
+
                   return (
                     <div
                       key={rb.id}
-                      onClick={() => setSelectedRunbookId(rb.id)}
+                      onClick={() => {
+                        setBreadcrumbStack([]);
+                        setActiveRunbookOverride(null);
+                        setSelectedRunbookId(rb.id);
+                      }}
                       className="sl-rb-surface p-4 space-y-3 cursor-pointer hover:border-sl-accent sl-rb-transition flex flex-col justify-between"
                     >
                       <div className="space-y-1.5">
@@ -1028,9 +1229,11 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
                           <span>
                             {rb.kind === 'template'
                               ? 'Vorlage'
-                              : rb.eventUri
-                                ? 'Termin-Runbook'
-                                : 'Entwurf'}
+                              : rb.parentRunbookId
+                                ? 'Unter-Runbook'
+                                : rb.eventUri
+                                  ? 'Termin-Runbook'
+                                  : 'Entwurf'}
                             {' · '}
                             {rb.templateCategory}
                           </span>
@@ -1044,13 +1247,71 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
                         {rb.subtitle && (
                           <p className="text-xs text-sl-muted line-clamp-2">{rb.subtitle}</p>
                         )}
+
+                        {/* Ruhige, ungerahmte Status-Metadaten (Termin / Delegation / Verwendung) */}
+                        {rb.kind !== 'template' && (
+                          <div className="pt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-sl-muted">
+                            {rb.eventSnapshot ? (
+                              <span className="inline-flex items-center gap-1 text-sl-accent font-medium">
+                                <Calendar className="w-3 h-3 shrink-0" />
+                                Termin: {rb.eventSnapshot.title}
+                              </span>
+                            ) : !rb.parentRunbookId ? (
+                              <span>Kein Termin</span>
+                            ) : null}
+
+                            {isDelegatedMine && usedIn[0] && (
+                              <span className="inline-flex items-center gap-1 text-sl-heading font-medium">
+                                <UserCheck className="w-3 h-3 text-sl-accent shrink-0" />
+                                Delegiert aus: {usedIn[0].parentTitle}
+                                {usedIn[0].budgetMinutes !== null
+                                  ? ` (${usedIn[0].budgetMinutes} Min)`
+                                  : ''}
+                              </span>
+                            )}
+
+                            {!isDelegatedMine && usedIn.length > 0 && (
+                              <span className="inline-flex items-center gap-1 text-sl-heading font-medium">
+                                <Layers className="w-3 h-3 text-sl-accent shrink-0" />
+                                {usedIn.length === 1
+                                  ? `Genutzt in: ${usedIn[0].parentTitle}`
+                                  : `Genutzt in ${usedIn.length} Plänen`}
+                              </span>
+                            )}
+
+                            {!rb.eventSnapshot && !rb.parentRunbookId && usedIn.length === 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Unverknüpft</span>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="pt-3 border-t border-sl-border/70 flex flex-wrap items-center justify-between gap-2 text-xs text-sl-muted">
-                        <div className="flex items-center gap-2 sl-rb-mono">
+                        <div className="flex flex-wrap items-center gap-2 sl-rb-mono">
                           <span>{rb.metaBlocks.length} Meta</span>
                           <span>·</span>
                           <span>{rb.slots.length} Slots</span>
+                          {subSummaries.length > 0 && (
+                            <>
+                              <span>·</span>
+                              <span className="inline-flex items-center gap-1 text-sl-heading">
+                                <Layers className="w-3 h-3 text-sl-accent" />
+                                {subSummaries.length} Unter-RB
+                              </span>
+                            </>
+                          )}
+                          {overBudgetCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-amber-600"
+                              title="Mindestens ein Unter-Runbook überschreitet das Zeitbudget"
+                            >
+                              <AlertTriangle className="w-3 h-3" />
+                              Budget
+                            </span>
+                          )}
                           {coupledCount > 0 && (
                             <>
                               <span>·</span>
@@ -1234,7 +1495,10 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
                       >
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2 text-xs text-sl-muted">
-                            <span>Privat · Entwurf · {dr.templateCategory}</span>
+                            <span>
+                              {dr.parentRunbookId ? 'Privat · Delegiert' : 'Privat · Entwurf'} ·{' '}
+                              {dr.templateCategory}
+                            </span>
                             <span className="sl-rb-mono">
                               {dr.startTime} · {sched.totalDurationMinutes} Min
                             </span>
@@ -1245,6 +1509,18 @@ function RunbookMainView({ ctx }: PluginAnsichtProps) {
                           {dr.subtitle && (
                             <p className="text-xs text-sl-muted line-clamp-2">{dr.subtitle}</p>
                           )}
+                          <div className="pt-0.5 text-[11px] text-sl-muted">
+                            {dr.usedIn && dr.usedIn.length > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-sl-heading font-medium">
+                                <Layers className="w-3 h-3 text-sl-accent" />
+                                {dr.usedIn.length === 1
+                                  ? `Genutzt in: ${dr.usedIn[0].parentTitle}`
+                                  : `Genutzt in ${dr.usedIn.length} Plänen`}
+                              </span>
+                            ) : (
+                              <span>Unverknüpft</span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="pt-3 border-t border-sl-border/70 flex flex-wrap items-center justify-between gap-2 text-xs text-sl-muted">
