@@ -12,7 +12,7 @@ audience:
 
 # SidelineOS-runbook – Überblick
 
-`SidelineOS-runbook` ersetzt starre Trainings- oder Spieltagsformulare durch ein modulares **Event-Runbook**, das sich direkt an Termine im Kalender andockt oder vorab als Entwurf bzw. Vorlage gepflegt wird.
+`SidelineOS-runbook` ersetzt starre Trainings- oder Spieltagsformulare durch ein modulares **Event-Runbook**, das als reguläre SidelineOS-Entity in Termine oder Beiträge eingebettet wird und Vorlagen, Bausteine sowie Entwürfe nahtlos zwischen privatem Bereich und Space nutzbar macht.
 
 ## Die drei Bereiche jedes Runbooks
 

@@ -697,9 +697,195 @@ function buildSeedData(): { runbooks: StoredRunbookRow[]; blockDefs: StoredBlock
     updatedAt: now,
   };
 
+  // 5. Privater Custom-Baustein von Head Coach (nur für user-hc sichtbar)
+  const privateVideoStation: BlockDefinition = {
+    id: 'bdef_private_video',
+    slug: 'private_video_station',
+    name: 'Sideline Video-Station',
+    description: 'Persönlicher Baustein für Film-Aufbau & Kamera-Check vor dem Training.',
+    placement: 'both',
+    isBuiltin: false,
+    scopeType: 'user',
+    scopeId: 'user-hc',
+    visual: { layout: 'checklist', accent: 'accent', icon: 'flag', highlightOnPrint: false },
+    fields: [
+      { id: 'f_pv_meta', kind: 'meta', label: 'Kamera-Setup' },
+      { id: 'f_pv_chk', kind: 'checklist', label: 'Kamera-Checkliste' },
+    ],
+    defaultDurationMode: 'fixed_duration',
+    defaultDurationMinutes: 10,
+    defaultRules: createDefaultRules(),
+    defaultPayload: {
+      metaEntries: [{ key: 'Winkel', value: 'Endzone + Pressbox' }],
+      checklist: [
+        { id: 'chk_pv_1', text: 'SD-Karten & Akkus prüfen', checked: false },
+        { id: 'chk_pv_2', text: 'Endzone-Turm ausrichten', checked: false },
+      ],
+    },
+    createdBy: 'user-hc',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  // 6. Private Vorlage von Head Coach (referenziert privaten Baustein)
+  const privateTplHcId = 'tpl_private_hc_walkthrough';
+  const privateTplHc: RunbookRecord = {
+    id: privateTplHcId,
+    uri: buildRunbookUri(privateTplHcId),
+    scopeType: 'user',
+    scopeId: 'user-hc',
+    kind: 'template',
+    status: 'published',
+    title: 'Walkthrough & Video-Briefing (Privat)',
+    subtitle: 'Persönliche Head-Coach-Vorlage für den Abend vor dem Spieltag',
+    templateCategory: 'Meeting',
+    eventUri: null,
+    eventSnapshot: null,
+    startTime: '19:00',
+    endTime: '20:00',
+    metaBlocks: [
+      {
+        id: 'meta_pv_1',
+        runbookId: privateTplHcId,
+        blockTypeSlug: 'private_video_station',
+        title: 'Sideline Video-Station',
+        sortOrder: 0,
+        payload: {
+          metaEntries: [{ key: 'Winkel', value: 'Endzone + Pressbox' }],
+          checklist: [
+            { id: 'chk_pv_a', text: 'Beamer & Clicker testen', checked: false },
+            { id: 'chk_pv_b', text: 'Redzone-Playlist laden', checked: false },
+          ],
+        },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    sections: [
+      { id: 'sec_pv_1', runbookId: privateTplHcId, title: 'Walkthrough', layout: 'full', sortOrder: 0, tracks: [] },
+    ],
+    slots: [
+      {
+        id: 'slot_pv_1',
+        runbookId: privateTplHcId,
+        sectionId: 'sec_pv_1',
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: 'Scripted Walkthrough (15 Plays)',
+        sortOrder: 0,
+        durationMode: 'fixed_duration',
+        durationMinutes: 30,
+        fixedStartTime: null,
+        payload: { richtext: 'Tempo 50 %, Fokus auf Alignment und Motions.' },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    couplings: [],
+    createdBy: 'user-hc',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  // 7. Privater unverknüpfter Entwurf von Head Coach
+  const privateDraftHcId = 'rb_private_hc_camp';
+  const privateDraftHc: RunbookRecord = {
+    id: privateDraftHcId,
+    uri: buildRunbookUri(privateDraftHcId),
+    scopeType: 'user',
+    scopeId: 'user-hc',
+    kind: 'draft',
+    status: 'draft',
+    title: 'Trainingslager Tag 1 · Entwurf (Privat)',
+    subtitle: 'Vorentwurf aus meinem privaten Bereich',
+    templateCategory: 'Camp',
+    eventUri: null,
+    eventSnapshot: null,
+    startTime: '09:30',
+    endTime: '12:00',
+    metaBlocks: [],
+    sections: [
+      { id: 'sec_pc_1', runbookId: privateDraftHcId, title: 'Vormittagseinheit', layout: 'full', sortOrder: 0, tracks: [] },
+    ],
+    slots: [
+      {
+        id: 'slot_pc_1',
+        runbookId: privateDraftHcId,
+        sectionId: 'sec_pc_1',
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: 'Camp-Auftakt & Gruppen-Einteilung',
+        sortOrder: 0,
+        durationMode: 'fixed_duration',
+        durationMinutes: 20,
+        fixedStartTime: null,
+        payload: { richtext: '' },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    couplings: [],
+    createdBy: 'user-hc',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  // 8. Private Vorlage von Offense Coach (darf für user-hc niemals sichtbar sein!)
+  const privateTplOcId = 'tpl_private_oc_qb';
+  const privateTplOc: RunbookRecord = {
+    id: privateTplOcId,
+    uri: buildRunbookUri(privateTplOcId),
+    scopeType: 'user',
+    scopeId: 'user-oc',
+    kind: 'template',
+    status: 'published',
+    title: 'QB-School Privatvorlage (OC)',
+    subtitle: 'Nur für Coach Klein sichtbar',
+    templateCategory: 'Training',
+    eventUri: null,
+    eventSnapshot: null,
+    startTime: '18:00',
+    endTime: null,
+    metaBlocks: [],
+    sections: [
+      { id: 'sec_oc_1', runbookId: privateTplOcId, title: 'QB Drills', layout: 'full', sortOrder: 0, tracks: [] },
+    ],
+    slots: [
+      {
+        id: 'slot_oc_1',
+        runbookId: privateTplOcId,
+        sectionId: 'sec_oc_1',
+        trackId: 'shared',
+        mergeTrackIds: [],
+        blockTypeSlug: 'standard_slot',
+        title: 'Footwork & Pocket-Movement',
+        sortOrder: 0,
+        durationMode: 'fixed_duration',
+        durationMinutes: 25,
+        fixedStartTime: null,
+        payload: { richtext: '' },
+        rules: createDefaultRules(),
+        attachments: [],
+      },
+    ],
+    couplings: [],
+    createdBy: 'user-oc',
+    createdAt: now,
+    updatedAt: now,
+  };
+
   return {
-    runbooks: [toStoredRunbookRow(rb1), toStoredRunbookRow(draft), toStoredRunbookRow(tpl)],
-    blockDefs: [toStoredBlockDefRow(customFieldSetup)],
+    runbooks: [
+      toStoredRunbookRow(rb1),
+      toStoredRunbookRow(draft),
+      toStoredRunbookRow(tpl),
+      toStoredRunbookRow(privateTplHc),
+      toStoredRunbookRow(privateDraftHc),
+      toStoredRunbookRow(privateTplOc),
+    ],
+    blockDefs: [toStoredBlockDefRow(customFieldSetup), toStoredBlockDefRow(privateVideoStation)],
   };
 }
 
@@ -842,6 +1028,12 @@ export function createInMemoryRunbookDb(seed = true): PluginDbScope {
         const rows = blockDefs
           .filter((b) => b.scope_type === scopeType && b.scope_id === scopeId)
           .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+        return { rows: rows as unknown as T[], rowCount: rows.length };
+      }
+
+      if (q.startsWith('SELECT * FROM block_definitions WHERE id = $1')) {
+        const [id] = params as [string];
+        const rows = blockDefs.filter((b) => b.id === id);
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }
 

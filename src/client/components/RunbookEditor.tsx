@@ -5,8 +5,10 @@ import {
   CheckCircle2,
   Filter,
   LayoutTemplate,
+  Lock,
   Plus,
   Users,
+  X,
 } from 'lucide-react';
 import type { PluginLaufzeitKontext } from '@sidelineos/plugin-sdk';
 import {
@@ -47,11 +49,11 @@ interface RunbookEditorProps {
   ctx: PluginLaufzeitKontext;
   runbook: RunbookRecord;
   templates: RunbookRecord[];
+  personalTemplates?: RunbookRecord[];
   allBlockDefs: BlockDefinition[];
   availableTags: string[];
   availableMembers: AvailableMemberOption[];
   memberNamesByUuid: Record<string, string>;
-  embeddedInCalendar?: boolean;
   onUpdateRunbook: (patch: Partial<RunbookRecord>) => Promise<void>;
   onPatchSlot: (slotId: string, patch: Record<string, unknown>) => Promise<void>;
   onPatchMetaBlock: (blockId: string, patch: Record<string, unknown>) => Promise<void>;
@@ -71,11 +73,11 @@ export function RunbookEditor({
   ctx,
   runbook,
   templates,
+  personalTemplates = [],
   allBlockDefs,
   availableTags,
   availableMembers,
   memberNamesByUuid,
-  embeddedInCalendar = false,
   onUpdateRunbook,
   onPatchSlot,
   onPatchMetaBlock,
@@ -211,12 +213,10 @@ export function RunbookEditor({
     ])
   ).filter(Boolean);
 
+  const personalTplList = personalTemplates.filter((t) => t.id !== runbook.id);
+
   return (
-    <div
-      className={`grid grid-cols-1 ${
-        embeddedInCalendar ? 'lg:grid-cols-[230px_1fr]' : 'lg:grid-cols-[256px_1fr]'
-      } gap-6 items-start`}
-    >
+    <div className="grid grid-cols-1 lg:grid-cols-[256px_1fr] gap-6 items-start">
       {/* Linke Sidebar: Perspektivwechsel & Vorlagen */}
       <aside className="space-y-4 sl-rb-no-print lg:sticky lg:top-4">
         <div className="sl-rb-surface p-4 space-y-3">
@@ -335,44 +335,67 @@ export function RunbookEditor({
             </button>
           )}
 
-          {manager && (suggestedTemplates.length > 0 || otherTemplates.length > 0) && (
-            <div className="space-y-2 pt-1">
-              {suggestedTemplates.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[11px] text-sl-muted">
-                    Passend zu „{runbook.templateCategory}“
+          {manager &&
+            (suggestedTemplates.length > 0 ||
+              otherTemplates.length > 0 ||
+              personalTplList.length > 0) && (
+              <div className="space-y-2.5 pt-1">
+                {suggestedTemplates.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-sl-muted">
+                      Passend zu „{runbook.templateCategory}“
+                    </div>
+                    {suggestedTemplates.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => void onApplyTemplate(tpl.id)}
+                        className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-heading truncate"
+                        title={`Vorlage „${tpl.title}“ anwenden`}
+                      >
+                        {tpl.title}
+                      </button>
+                    ))}
                   </div>
-                  {suggestedTemplates.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => void onApplyTemplate(tpl.id)}
-                      className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-heading truncate"
-                      title={`Vorlage „${tpl.title}“ anwenden`}
-                    >
-                      {tpl.title}
-                    </button>
-                  ))}
-                </div>
-              )}
+                )}
 
-              {otherTemplates.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[11px] text-sl-muted">Weitere Vorlagen</div>
-                  {otherTemplates.slice(0, 4).map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => void onApplyTemplate(tpl.id)}
-                      className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-text truncate"
-                    >
-                      {tpl.title}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                {otherTemplates.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-sl-muted">Weitere Vorlagen</div>
+                    {otherTemplates.slice(0, 4).map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => void onApplyTemplate(tpl.id)}
+                        className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-text truncate"
+                      >
+                        {tpl.title}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {personalTplList.length > 0 && (
+                  <div className="space-y-1 pt-2 border-t border-sl-border/70">
+                    <div className="text-[11px] text-sl-muted flex items-center gap-1">
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span>Aus meinem Bereich</span>
+                    </div>
+                    {personalTplList.slice(0, 4).map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => void onApplyTemplate(tpl.id)}
+                        className="w-full text-left px-2.5 py-1.5 rounded border border-sl-border bg-sl-canvas hover:border-sl-accent text-xs text-sl-text truncate"
+                        title={`Private Vorlage „${tpl.title}“ anwenden`}
+                      >
+                        {tpl.title}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
         </div>
       </aside>
 
@@ -392,20 +415,69 @@ export function RunbookEditor({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{runbook.templateCategory}</span>
-                {runbook.eventSnapshot && (
+                {runbook.eventSnapshot ? (
                   <>
                     <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        runbook.eventUri && ctx.navigateToUri?.(runbook.eventUri)
-                      }
-                      className="inline-flex items-center gap-1 text-sl-accent hover:underline"
-                    >
-                      <Calendar className="w-3 h-3" />
-                      {runbook.eventSnapshot.title}
-                    </button>
+                    <span className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runbook.eventUri && ctx.navigateToUri?.(runbook.eventUri)
+                        }
+                        className="inline-flex items-center gap-1 text-sl-accent hover:underline"
+                      >
+                        <Calendar className="w-3 h-3" />
+                        {runbook.eventSnapshot.title}
+                      </button>
+                      {manager && runbook.kind !== 'template' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onUpdateRunbook({ eventUri: null, eventSnapshot: null })
+                          }
+                          className="p-0.5 text-sl-muted hover:text-sl-heading"
+                          title="Termin-Verknüpfung lösen"
+                          aria-label="Termin-Verknüpfung lösen"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </span>
                   </>
+                ) : (
+                  manager &&
+                  runbook.kind !== 'template' &&
+                  ctx.openEntityPicker && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          ctx.openEntityPicker?.({
+                            allowedKinds: ['item'],
+                            allowedTypes: ['event'],
+                            defaultDisplayMode: 'chip',
+                            spaceId: ctx.space?.id ?? null,
+                            title: 'Kalender-Termin verknüpfen (für Teilnahme-Kopfzahlen)',
+                            onSelect: (sel) => {
+                              void onUpdateRunbook({
+                                eventUri: sel.uri,
+                                eventSnapshot: {
+                                  eventUri: sel.uri,
+                                  eventId: sel.id,
+                                  title: sel.title,
+                                },
+                              });
+                            },
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-sl-muted hover:text-sl-accent"
+                      >
+                        <Calendar className="w-3 h-3" />
+                        Termin verknüpfen
+                      </button>
+                    </>
+                  )
                 )}
               </div>
 

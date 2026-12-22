@@ -37,14 +37,13 @@ import {
 } from '../domain/rules';
 import { computeRunbookSchedule, detectCouplingCycle, parseTimeToMinutes } from '../domain/timing';
 import {
-  buildEventUri,
   buildRunbookUri,
   parseEventIdFromUri,
   type ActorContext,
   type BlockAttachment,
   type BlockDefinition,
   type EventSnapshot,
-  type RunbookBadgeSummary,
+  type PersonalLibraryData,
   type RunbookKind,
   type RunbookMetaBlock,
   type RunbookRecord,
@@ -52,6 +51,7 @@ import {
   type SlotCoupling,
   type TimelineSection,
   type TimelineSlot,
+  type TransferItemType,
 } from '../domain/types';
 import { RUNBOOK_MIGRATIONS } from './migrations';
 
@@ -332,6 +332,189 @@ async function loadRunbookRow(
   return null;
 }
 
+/** Lädt ein privates Runbook streng exklusiv für dessen Ersteller (`scope_type='user' AND scope_id=ctx.user.uuid`). */
+async function loadPersonalRunbookRow(
+  ctx: Pick<PluginBackendKontext, 'db' | 'user'>,
+  runbookId: string
+): Promise<RunbookDbRow | null> {
+  const res = await ctx.db.query<RunbookDbRow>(
+    `SELECT * FROM runbooks WHERE id = $1`,
+    [runbookId]
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  if (row.scope_type === 'user' && row.scope_id === ctx.user.uuid) {
+    return row;
+  }
+  return null;
+}
+
+async function upsertBlockDefRow(
+  ctx: Pick<PluginBackendKontext, 'db'>,
+  def: BlockDefinition
+): Promise<void> {
+  await ctx.db.query(
+    `INSERT INTO block_definitions (
+      id, scope_type, scope_id, slug, name, description, placement,
+      visual_json, fields_json, default_duration_mode, default_duration_minutes,
+      default_rules_json, default_payload_json, created_by, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+    ON CONFLICT (scope_type, scope_id, slug) DO UPDATE SET
+      name = EXCLUDED.name,
+      description = EXCLUDED.description,
+      placement = EXCLUDED.placement,
+      visual_json = EXCLUDED.visual_json,
+      fields_json = EXCLUDED.fields_json,
+      default_duration_mode = EXCLUDED.default_duration_mode,
+      default_duration_minutes = EXCLUDED.default_duration_minutes,
+      default_rules_json = EXCLUDED.default_rules_json,
+      default_payload_json = EXCLUDED.default_payload_json,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      def.id,
+      def.scopeType,
+      def.scopeId,
+      def.slug,
+      def.name,
+      def.description,
+      def.placement,
+      JSON.stringify(def.visual),
+      JSON.stringify(def.fields),
+      def.defaultDurationMode,
+      def.defaultDurationMinutes,
+      JSON.stringify(def.defaultRules),
+      JSON.stringify(def.defaultPayload),
+      def.createdBy,
+      def.createdAt,
+      def.updatedAt,
+    ]
+  );
+}
+
+/**
+ * Kopiert referenzierte Custom-Block-Definitionen aus dem Quell-Scope in den Ziel-Scope,
+ * sofern der Slug dort noch nicht vorhanden ist (verhindert defekte Blöcke im Team-Space).
+ */
+async function ensureReferencedBlockDefsInScope(
+  ctx: Pick<PluginBackendKontext, 'db' | 'user'>,
+  sourceScopeType: 'user' | 'space',
+  sourceScopeId: string,
+  targetScopeType: 'user' | 'space',
+  targetScopeId: string,
+  runbook: Pick<RunbookRecord, 'metaBlocks' | 'slots'>
+): Promise<BlockDefinition[]> {
+  if (sourceScopeType === targetScopeType && sourceScopeId === targetScopeId) return [];
+  const builtinSlugs = new Set(BUILTIN_BLOCK_DEFINITIONS.map((b) => b.slug));
+  const usedSlugs = new Set<string>();
+  for (const m of runbook.metaBlocks) {
+    if (!builtinSlugs.has(m.blockTypeSlug)) usedSlugs.add(m.blockTypeSlug);
+  }
+  for (const s of runbook.slots) {
+    if (!builtinSlugs.has(s.blockTypeSlug)) usedSlugs.add(s.blockTypeSlug);
+  }
+  if (usedSlugs.size === 0) return [];
+
+  const [sourceRes, targetRes] = await Promise.all([
+    ctx.db.query<BlockDefDbRow>(
+      `SELECT * FROM block_definitions WHERE scope_type = $1 AND scope_id = $2 ORDER BY updated_at DESC`,
+      [sourceScopeType, sourceScopeId]
+    ),
+    ctx.db.query<BlockDefDbRow>(
+      `SELECT * FROM block_definitions WHERE scope_type = $1 AND scope_id = $2 ORDER BY updated_at DESC`,
+      [targetScopeType, targetScopeId]
+    ),
+  ]);
+
+  const existingTargetSlugs = new Set(targetRes.rows.map((r) => r.slug));
+  const copied: BlockDefinition[] = [];
+  const now = new Date().toISOString();
+
+  for (const row of sourceRes.rows) {
+    if (!usedSlugs.has(row.slug) || existingTargetSlugs.has(row.slug)) continue;
+    const srcDef = rowToBlockDef(row);
+    const copy: BlockDefinition = {
+      ...srcDef,
+      id: createId('bdef'),
+      scopeType: targetScopeType,
+      scopeId: targetScopeId,
+      defaultPayload: clonePayloadWithFreshIds(srcDef.defaultPayload),
+      createdBy: ctx.user.uuid,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await upsertBlockDefRow(ctx, copy);
+    existingTargetSlugs.add(copy.slug);
+    copied.push(copy);
+  }
+  return copied;
+}
+
+function findTargetSpaceAccess(
+  ctx: PluginBackendKontext,
+  targetSpaceId: string
+): { allowed: true } | { allowed: false; response: PluginBackendAntwort } {
+  const fromMemberSpaces = ctx.memberSpaces?.find((ms) => ms.spaceId === targetSpaceId);
+  const fromActiveSpace = ctx.space?.id === targetSpaceId ? ctx.space : null;
+
+  const status = fromActiveSpace?.status ?? fromMemberSpaces?.status ?? null;
+  const role = fromActiveSpace ? ctx.effectiveRole : (fromMemberSpaces?.effectiveRole ?? null);
+
+  if (!fromMemberSpaces && !fromActiveSpace) {
+    return {
+      allowed: false,
+      response: { status: 403, body: { fehler: 'Kein Zugriff auf den Ziel-Space.' } },
+    };
+  }
+  if (status === 'LOCKED') {
+    return {
+      allowed: false,
+      response: {
+        status: 423,
+        body: { fehler: 'Der Ziel-Space ist vorübergehend gesperrt (Lesemodus).', code: 'SPACE_LOCKED' },
+      },
+    };
+  }
+  if (status === 'ARCHIVED') {
+    return {
+      allowed: false,
+      response: {
+        status: 409,
+        body: { fehler: 'Der Ziel-Space ist archiviert und schreibgeschützt.', code: 'SPACE_ARCHIVED' },
+      },
+    };
+  }
+  if (role !== 'SPACE_ADMIN' && role !== 'STAFF') {
+    return {
+      allowed: false,
+      response: {
+        status: 403,
+        body: { fehler: 'Nur Space-Admins und Staff dürfen Vorlagen dauerhaft in einen Space kopieren.' },
+      },
+    };
+  }
+  return { allowed: true };
+}
+
+function findSourceSpaceActor(
+  ctx: PluginBackendKontext,
+  sourceSpaceId: string
+): ActorContext | null {
+  if (ctx.space?.id === sourceSpaceId) {
+    return buildActor(ctx);
+  }
+  const ms = ctx.memberSpaces?.find((s) => s.spaceId === sourceSpaceId);
+  if (!ms) return null;
+  return {
+    userUuid: ctx.user.uuid,
+    displayName: ctx.user.vollerName,
+    effectiveRole: ms.effectiveRole,
+    userTags: ms.tags ?? [],
+    isReadOnly: ms.status !== 'ACTIVE' || ms.effectiveRole === 'GUEST',
+    scopeType: 'space',
+    scopeId: ms.spaceId,
+  };
+}
+
 async function saveRunbookStructure(
   ctx: PluginBackendKontext,
   runbook: RunbookRecord
@@ -449,6 +632,44 @@ async function listCustomBlockDefs(ctx: PluginBackendKontext): Promise<BlockDefi
   return res.rows.map(rowToBlockDef);
 }
 
+/**
+ * Lädt im Space-Kontext die persönlichen Vorlagen, unverknüpften Entwürfe und Custom-Bausteine
+ * des angemeldeten Nutzers (`scope_type='user' AND scope_id=ctx.user.uuid`).
+ * Niemals sichtbar für andere Mitglieder.
+ */
+async function listPersonalLibrary(ctx: PluginBackendKontext): Promise<PersonalLibraryData> {
+  const { scopeType } = getScope(ctx);
+  if (scopeType !== 'space') {
+    return { templates: [], drafts: [], blockDefinitions: [] };
+  }
+  const [rbRes, bdRes] = await Promise.all([
+    ctx.db.query<RunbookDbRow>(
+      `SELECT * FROM runbooks WHERE scope_type = $1 AND scope_id = $2 ORDER BY updated_at DESC`,
+      ['user', ctx.user.uuid]
+    ),
+    ctx.db.query<BlockDefDbRow>(
+      `SELECT * FROM block_definitions WHERE scope_type = $1 AND scope_id = $2 ORDER BY updated_at DESC`,
+      ['user', ctx.user.uuid]
+    ),
+  ]);
+
+  const templates: RunbookRecord[] = [];
+  const drafts: RunbookRecord[] = [];
+  for (const row of rbRes.rows) {
+    if (row.kind === 'template') {
+      templates.push(rowToRunbook(row, 'owner'));
+    } else if (row.kind === 'draft' && !row.event_uri) {
+      drafts.push(rowToRunbook(row, 'owner'));
+    }
+  }
+
+  return {
+    templates,
+    drafts,
+    blockDefinitions: bdRes.rows.map(rowToBlockDef),
+  };
+}
+
 function normalizePath(rawPath: string): string {
   const trimmed = rawPath.split('?')[0].replace(/\/+$/, '');
   return trimmed || '/';
@@ -526,11 +747,12 @@ export const backendPlugin: SidelineBackendPlugin = {
     const actor = buildActor(ctx);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
 
-    // 1. Bootstrap (Runbooks, Vorlagen, Custom-Block-Definitionen)
+    // 1. Bootstrap (Runbooks, Vorlagen, Custom-Block-Definitionen + eigene private Bibliothek im Space)
     if (method === 'GET' && (route === '/bootstrap' || route === '/status')) {
-      const [runbooks, blockDefinitions] = await Promise.all([
+      const [runbooks, blockDefinitions, personalLibrary] = await Promise.all([
         listAccessibleRunbooks(ctx),
         listCustomBlockDefs(ctx),
+        listPersonalLibrary(ctx),
       ]);
       return {
         status: 200,
@@ -542,82 +764,12 @@ export const backendPlugin: SidelineBackendPlugin = {
           isReadOnly: ctx.isReadOnly,
           runbooks,
           blockDefinitions,
+          personalLibrary,
         },
       };
     }
 
-    // 2. Batch-Summary für Calendar Event-Card Badges (verhindert N+1)
-    if (method === 'POST' && route === '/entities/summary') {
-      const rawUris = Array.isArray(body.eventUris) ? body.eventUris : [];
-      const eventUris = rawUris
-        .filter((u): u is string => typeof u === 'string' && SIDELINE_URI_REGEX.test(u))
-        .slice(0, 100);
-
-      if (eventUris.length === 0) {
-        return { status: 200, body: { summaries: {} } };
-      }
-
-      const res = await ctx.db.query<RunbookDbRow>(
-        `SELECT * FROM runbooks WHERE scope_type = $1 AND scope_id = $2 AND event_uri = ANY($3::text[])`,
-        [scopeType, scopeId, eventUris]
-      );
-
-      const summaries: Record<string, RunbookBadgeSummary> = {};
-      for (const uri of eventUris) {
-        const eventId = parseEventIdFromUri(uri) ?? uri;
-        summaries[uri] = {
-          eventUri: uri,
-          eventId,
-          hasRunbook: false,
-          slotCount: 0,
-          checklistDone: 0,
-          checklistTotal: 0,
-        };
-      }
-
-      for (const row of res.rows) {
-        if (!row.event_uri) continue;
-        const filtered = filterRunbookForActor(rowToRunbook(row, 'owner'), actor);
-        const counts = computeChecklistCounts(filtered);
-        summaries[row.event_uri] = {
-          eventUri: row.event_uri,
-          eventId: parseEventIdFromUri(row.event_uri) ?? row.event_uri,
-          hasRunbook: true,
-          runbookId: filtered.id,
-          title: filtered.title,
-          slotCount: filtered.slots.length,
-          checklistDone: counts.done,
-          checklistTotal: counts.total,
-          status: filtered.status,
-        };
-      }
-
-      return { status: 200, body: { summaries } };
-    }
-
-    // 3. Runbook per Event-ID laden (für Calendar Tab-Slot)
-    const byEventMatch = /^\/by-event\/([a-zA-Z0-9._-]+)$/.exec(route);
-    if (method === 'GET' && byEventMatch) {
-      const eventId = byEventMatch[1];
-      const eventUri = buildEventUri(eventId);
-      const res = await ctx.db.query<RunbookDbRow>(
-        `SELECT * FROM runbooks WHERE scope_type = $1 AND scope_id = $2 AND event_uri = $3 ORDER BY updated_at DESC`,
-        [scopeType, scopeId, eventUri]
-      );
-      const row = res.rows[0];
-      if (!row) {
-        return { status: 200, body: { runbook: null, eventUri } };
-      }
-      return {
-        status: 200,
-        body: {
-          runbook: filterRunbookForActor(rowToRunbook(row, 'owner'), actor),
-          eventUri,
-        },
-      };
-    }
-
-    // 4. Runbooks auflisten / neu anlegen
+    // 2. Runbooks auflisten / neu anlegen
     if (method === 'GET' && route === '/runbooks') {
       const runbooks = await listAccessibleRunbooks(ctx);
       return { status: 200, body: { runbooks } };
@@ -652,42 +804,103 @@ export const backendPlugin: SidelineBackendPlugin = {
             }
           : null;
 
-      // Option A: Bestehenden Entwurf an Termin ankoppeln
-      if (draftId && eventUriRaw) {
-        const loaded = await loadRunbookRow(ctx, draftId);
-        if (!loaded || loaded.accessMode !== 'owner') {
+      // Option A: Bestehenden Entwurf (aus aktivem Scope ODER privatem Bereich des Erstellers) übernehmen
+      if (draftId) {
+        const activeLoaded = await loadRunbookRow(ctx, draftId);
+        const personalRow = !activeLoaded ? await loadPersonalRunbookRow(ctx, draftId) : null;
+
+        if (activeLoaded && activeLoaded.accessMode === 'owner' && eventUriRaw) {
+          const existing = rowToRunbook(activeLoaded.row, 'owner');
+          if (!isRunbookManager(existing, actor)) {
+            return { status: 403, body: { fehler: 'Keine Berechtigung zum Verknüpfen dieses Entwurfs.' } };
+          }
+          const linked: RunbookRecord = {
+            ...existing,
+            kind: 'event',
+            eventUri: eventUriRaw,
+            eventSnapshot,
+            startTime:
+              parseTimeToMinutes(body.startTime as string) !== null
+                ? String(body.startTime)
+                : existing.startTime,
+            endTime:
+              parseTimeToMinutes(body.endTime as string) !== null
+                ? String(body.endTime)
+                : existing.endTime,
+          };
+          const saved = await saveRunbookStructure(ctx, linked);
+          emitMetric(ctx, 'runbook.event_attached');
+          return { status: 200, body: { runbook: filterRunbookForActor(saved, actor) } };
+        }
+
+        const sourceRow =
+          activeLoaded?.row ??
+          (personalRow && personalRow.kind === 'draft' && !personalRow.event_uri ? personalRow : null);
+        if (!sourceRow) {
           return { status: 404, body: { fehler: 'Entwurf nicht gefunden.' } };
         }
-        const existing = rowToRunbook(loaded.row, 'owner');
-        if (!isRunbookManager(existing, actor)) {
-          return { status: 403, body: { fehler: 'Keine Berechtigung zum Verknüpfen dieses Entwurfs.' } };
-        }
-        const linked: RunbookRecord = {
-          ...existing,
-          kind: 'event',
+        const sourceDraft = rowToRunbook(sourceRow, 'owner');
+        const newId = `rb_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const now = new Date().toISOString();
+        const remapped = remapStructureIds(
+          newId,
+          sourceDraft.metaBlocks,
+          sourceDraft.sections,
+          sourceDraft.slots,
+          sourceDraft.couplings
+        );
+        const copiedBlocks = await ensureReferencedBlockDefsInScope(
+          ctx,
+          sourceDraft.scopeType,
+          sourceDraft.scopeId,
+          scopeType,
+          scopeId,
+          sourceDraft
+        );
+        const created: RunbookRecord = {
+          id: newId,
+          uri: buildRunbookUri(newId),
+          scopeType,
+          scopeId,
+          kind: eventUriRaw ? 'event' : 'draft',
+          status: 'draft',
+          title: sanitizeText(body.title, 120) || eventSnapshot?.title || sourceDraft.title,
+          subtitle: sanitizeText(body.subtitle, 200) || sourceDraft.subtitle,
+          templateCategory: sanitizeText(body.templateCategory, 60) || sourceDraft.templateCategory,
           eventUri: eventUriRaw,
           eventSnapshot,
           startTime:
             parseTimeToMinutes(body.startTime as string) !== null
               ? String(body.startTime)
-              : existing.startTime,
+              : sourceDraft.startTime,
           endTime:
             parseTimeToMinutes(body.endTime as string) !== null
               ? String(body.endTime)
-              : existing.endTime,
+              : sourceDraft.endTime,
+          ...remapped,
+          createdBy: ctx.user.uuid,
+          createdAt: now,
+          updatedAt: now,
+          accessMode: 'owner',
         };
-        const saved = await saveRunbookStructure(ctx, linked);
-        emitMetric(ctx, 'runbook.event_attached');
-        return { status: 200, body: { runbook: filterRunbookForActor(saved, actor) } };
+        await insertRunbook(ctx, created);
+        emitMetric(ctx, 'runbook.created_from_draft');
+        return {
+          status: 201,
+          body: { runbook: filterRunbookForActor(created, actor), copiedBlockDefinitions: copiedBlocks },
+        };
       }
 
-      // Option B: Aus bestehender Vorlage erstellen
+      // Option B: Aus bestehender Vorlage erstellen (aktiver Scope ODER private Vorlage des Erstellers)
       if (templateId) {
-        const loaded = await loadRunbookRow(ctx, templateId);
-        if (!loaded) {
+        const activeLoaded = await loadRunbookRow(ctx, templateId);
+        const personalRow = !activeLoaded ? await loadPersonalRunbookRow(ctx, templateId) : null;
+        const tplRow =
+          activeLoaded?.row ?? (personalRow && personalRow.kind === 'template' ? personalRow : null);
+        if (!tplRow) {
           return { status: 404, body: { fehler: 'Vorlage nicht gefunden.' } };
         }
-        const tpl = rowToRunbook(loaded.row, loaded.accessMode);
+        const tpl = rowToRunbook(tplRow, activeLoaded?.accessMode ?? 'owner');
         const newId = `rb_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
         const now = new Date().toISOString();
         const remapped = remapStructureIds(
@@ -696,6 +909,14 @@ export const backendPlugin: SidelineBackendPlugin = {
           tpl.sections,
           tpl.slots,
           tpl.couplings
+        );
+        const copiedBlocks = await ensureReferencedBlockDefsInScope(
+          ctx,
+          tpl.scopeType,
+          tpl.scopeId,
+          scopeType,
+          scopeId,
+          tpl
         );
         const created: RunbookRecord = {
           id: newId,
@@ -725,7 +946,10 @@ export const backendPlugin: SidelineBackendPlugin = {
         };
         await insertRunbook(ctx, created);
         emitMetric(ctx, 'runbook.created_from_template');
-        return { status: 201, body: { runbook: filterRunbookForActor(created, actor) } };
+        return {
+          status: 201,
+          body: { runbook: filterRunbookForActor(created, actor), copiedBlockDefinitions: copiedBlocks },
+        };
       }
 
       // Option C: Neues Blanko-Runbook anlegen
@@ -751,7 +975,11 @@ export const backendPlugin: SidelineBackendPlugin = {
     const singleRunbookMatch = /^\/runbooks\/([a-zA-Z0-9._-]+)$/.exec(route);
     if (singleRunbookMatch) {
       const rbId = singleRunbookMatch[1];
-      const loaded = await loadRunbookRow(ctx, rbId);
+      let loaded = await loadRunbookRow(ctx, rbId);
+      if (!loaded && method === 'GET') {
+        const personal = await loadPersonalRunbookRow(ctx, rbId);
+        if (personal) loaded = { row: personal, accessMode: 'owner' };
+      }
       if (!loaded) return { status: 404, body: { fehler: 'Runbook nicht gefunden.' } };
       const fullRunbook = rowToRunbook(loaded.row, loaded.accessMode);
 
@@ -803,8 +1031,41 @@ export const backendPlugin: SidelineBackendPlugin = {
           };
         }
 
+        let nextEventUri = fullRunbook.eventUri;
+        let nextEventSnapshot = fullRunbook.eventSnapshot;
+        let nextKind = fullRunbook.kind;
+
+        if (body.eventUri === null) {
+          nextEventUri = null;
+          nextEventSnapshot = null;
+          if (fullRunbook.kind === 'event') nextKind = 'draft';
+        } else if (typeof body.eventUri === 'string' && SIDELINE_URI_REGEX.test(body.eventUri)) {
+          nextEventUri = body.eventUri;
+          const rawSnap =
+            body.eventSnapshot && typeof body.eventSnapshot === 'object'
+              ? (body.eventSnapshot as Record<string, unknown>)
+              : null;
+          nextEventSnapshot = {
+            eventUri: nextEventUri,
+            eventId: parseEventIdFromUri(nextEventUri) ?? sanitizeText(rawSnap?.eventId, 64),
+            title: sanitizeText(rawSnap?.title, 120) || 'Kalender-Termin',
+            category: sanitizeText(rawSnap?.category, 60) || undefined,
+            location: sanitizeText(rawSnap?.location, 120) || undefined,
+            startsAt: sanitizeText(rawSnap?.startsAt, 40) || undefined,
+            endsAt: sanitizeText(rawSnap?.endsAt, 40) || undefined,
+          };
+          if (fullRunbook.kind === 'draft') nextKind = 'event';
+        }
+
+        const nextMetaBlocks = Array.isArray(body.metaBlocks)
+          ? (body.metaBlocks as RunbookMetaBlock[])
+          : fullRunbook.metaBlocks;
+
         const updated: RunbookRecord = {
           ...fullRunbook,
+          kind: nextKind,
+          eventUri: nextEventUri,
+          eventSnapshot: nextEventSnapshot,
           title: typeof body.title === 'string' ? sanitizeText(body.title, 120) || fullRunbook.title : fullRunbook.title,
           subtitle: typeof body.subtitle === 'string' ? sanitizeText(body.subtitle, 200) : fullRunbook.subtitle,
           status:
@@ -825,13 +1086,15 @@ export const backendPlugin: SidelineBackendPlugin = {
               : typeof body.endTime === 'string' && parseTimeToMinutes(body.endTime) !== null
                 ? body.endTime
                 : fullRunbook.endTime,
-          metaBlocks: Array.isArray(body.metaBlocks)
-            ? (body.metaBlocks as RunbookMetaBlock[])
-            : fullRunbook.metaBlocks,
+          metaBlocks: nextMetaBlocks,
           sections: nextSections,
           slots: nextSlots,
           couplings: nextCouplings,
         };
+
+        if (scopeType === 'space' && (ctx.effectiveRole === 'SPACE_ADMIN' || ctx.effectiveRole === 'STAFF')) {
+          await ensureReferencedBlockDefsInScope(ctx, 'user', ctx.user.uuid, scopeType, scopeId, updated);
+        }
 
         const saved = await saveRunbookStructure(ctx, updated);
         return { status: 200, body: { runbook: filterRunbookForActor(saved, actor) } };
@@ -1323,7 +1586,174 @@ export const backendPlugin: SidelineBackendPlugin = {
       };
     }
 
-    // 13. pdfme-Export Metrik-Meldung
+    // 13. Dauerhafte unabhängige Kopie zwischen privatem Bereich und Space (`POST /transfer`)
+    if (method === 'POST' && route === '/transfer') {
+      const itemType: TransferItemType | null =
+        body.itemType === 'runbook' || body.itemType === 'block_definition'
+          ? body.itemType
+          : null;
+      const sourceId = sanitizeText(body.sourceId, 96);
+      const targetScopeType =
+        body.targetScopeType === 'user' || body.targetScopeType === 'space'
+          ? body.targetScopeType
+          : null;
+
+      if (!itemType || !sourceId || !targetScopeType) {
+        return {
+          status: 400,
+          body: { fehler: 'Ungültige Übertragungsanfrage (itemType, sourceId und targetScopeType erforderlich).' },
+        };
+      }
+
+      let targetScopeId: string;
+      if (targetScopeType === 'user') {
+        // Immer streng in den eigenen privaten Bereich des aktuellen Nutzers
+        targetScopeId = ctx.user.uuid;
+      } else {
+        const requestedSpaceId = sanitizeText(body.targetScopeId, 128) || (ctx.space?.id ?? '');
+        if (!requestedSpaceId) {
+          return { status: 400, body: { fehler: 'Ziel-Space fehlt.' } };
+        }
+        const accessCheck = findTargetSpaceAccess(ctx, requestedSpaceId);
+        if (!accessCheck.allowed) return accessCheck.response;
+        targetScopeId = requestedSpaceId;
+      }
+
+      const now = new Date().toISOString();
+
+      if (itemType === 'runbook') {
+        const res = await ctx.db.query<RunbookDbRow>(
+          `SELECT * FROM runbooks WHERE id = $1`,
+          [sourceId]
+        );
+        const row = res.rows[0];
+        if (!row) {
+          return { status: 404, body: { fehler: 'Quell-Eintrag nicht gefunden.' } };
+        }
+
+        let sourceRecord: RunbookRecord;
+        if (row.scope_type === 'user') {
+          if (row.scope_id !== ctx.user.uuid) {
+            return { status: 404, body: { fehler: 'Quell-Eintrag nicht gefunden.' } };
+          }
+          sourceRecord = rowToRunbook(row, 'owner');
+        } else {
+          const sourceActor = findSourceSpaceActor(ctx, row.scope_id);
+          if (!sourceActor) {
+            return { status: 404, body: { fehler: 'Quell-Eintrag nicht gefunden.' } };
+          }
+          // Beim Kopieren aus einem Space strikt auf sichtbare Blöcke des Nutzers filtern (Zero-Leak)
+          sourceRecord = filterRunbookForActor(rowToRunbook(row, 'owner'), sourceActor);
+        }
+
+        if (sourceRecord.scopeType === targetScopeType && sourceRecord.scopeId === targetScopeId) {
+          return {
+            status: 400,
+            body: { fehler: 'Eintrag liegt bereits in diesem Zielbereich.' },
+          };
+        }
+
+        if (sourceRecord.kind !== 'template' && !(sourceRecord.kind === 'draft' && !sourceRecord.eventUri)) {
+          return {
+            status: 400,
+            body: { fehler: 'Nur Vorlagen und unverknüpfte Entwürfe können zwischen Bereichen kopiert werden.' },
+          };
+        }
+
+        const idPrefix = sourceRecord.kind === 'template' ? 'tpl' : 'rb';
+        const newId = `${idPrefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const remapped = remapStructureIds(
+          newId,
+          sourceRecord.metaBlocks,
+          sourceRecord.sections,
+          sourceRecord.slots,
+          sourceRecord.couplings
+        );
+        const copiedBlocks = await ensureReferencedBlockDefsInScope(
+          ctx,
+          sourceRecord.scopeType,
+          sourceRecord.scopeId,
+          targetScopeType,
+          targetScopeId,
+          sourceRecord
+        );
+
+        const copied: RunbookRecord = {
+          ...sourceRecord,
+          ...remapped,
+          id: newId,
+          uri: buildRunbookUri(newId),
+          scopeType: targetScopeType,
+          scopeId: targetScopeId,
+          kind: sourceRecord.kind,
+          status: sourceRecord.kind === 'template' ? 'published' : 'draft',
+          eventUri: null,
+          eventSnapshot: null,
+          createdBy: ctx.user.uuid,
+          createdAt: now,
+          updatedAt: now,
+          accessMode: 'owner',
+        };
+        await insertRunbook(ctx, copied);
+        emitMetric(ctx, 'runbook.transferred');
+        return {
+          status: 201,
+          body: {
+            itemType: 'runbook',
+            runbook: copied,
+            copiedBlockDefinitions: copiedBlocks,
+          },
+        };
+      }
+
+      // itemType === 'block_definition'
+      const bdRes = await ctx.db.query<BlockDefDbRow>(
+        `SELECT * FROM block_definitions WHERE id = $1`,
+        [sourceId]
+      );
+      const bdRow = bdRes.rows[0];
+      if (!bdRow) {
+        return { status: 404, body: { fehler: 'Baustein nicht gefunden.' } };
+      }
+
+      if (bdRow.scope_type === 'user') {
+        if (bdRow.scope_id !== ctx.user.uuid) {
+          return { status: 404, body: { fehler: 'Baustein nicht gefunden.' } };
+        }
+      } else if (!findSourceSpaceActor(ctx, bdRow.scope_id)) {
+        return { status: 404, body: { fehler: 'Baustein nicht gefunden.' } };
+      }
+
+      if (bdRow.scope_type === targetScopeType && bdRow.scope_id === targetScopeId) {
+        return {
+          status: 400,
+          body: { fehler: 'Baustein liegt bereits in diesem Zielbereich.' },
+        };
+      }
+
+      const srcDef = rowToBlockDef(bdRow);
+      const copiedDef: BlockDefinition = {
+        ...srcDef,
+        id: createId('bdef'),
+        scopeType: targetScopeType,
+        scopeId: targetScopeId,
+        defaultPayload: clonePayloadWithFreshIds(srcDef.defaultPayload),
+        createdBy: ctx.user.uuid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await upsertBlockDefRow(ctx, copiedDef);
+      emitMetric(ctx, 'runbook.block_transferred');
+      return {
+        status: 201,
+        body: {
+          itemType: 'block_definition',
+          blockDefinition: copiedDef,
+        },
+      };
+    }
+
+    // 14. pdfme-Export Metrik-Meldung
     if (method === 'POST' && route === '/metrics/pdfme-export') {
       emitMetric(ctx, 'runbook.pdfme_exported');
       return { status: 200, body: { ok: true } };
@@ -1484,7 +1914,11 @@ export const backendPlugin: SidelineBackendPlugin = {
         continue;
       }
 
-      const loaded = await loadRunbookRow(ctx, match[1]);
+      let loaded = await loadRunbookRow(ctx, match[1]);
+      if (!loaded) {
+        const personal = await loadPersonalRunbookRow(ctx, match[1]);
+        if (personal) loaded = { row: personal, accessMode: 'owner' };
+      }
       if (!loaded) {
         results.push({
           uri: reqItem.uri,
@@ -1501,6 +1935,7 @@ export const backendPlugin: SidelineBackendPlugin = {
 
       const rb = filterRunbookForActor(rowToRunbook(loaded.row, loaded.accessMode), actor);
       const sched = computeRunbookSchedule(rb);
+      const checks = computeChecklistCounts(rb);
       results.push({
         uri: reqItem.uri,
         kind: 'item',
@@ -1515,7 +1950,10 @@ export const backendPlugin: SidelineBackendPlugin = {
         summaryFields: [
           { label: 'Kategorie', value: rb.templateCategory },
           { label: 'Start', value: rb.startTime },
-          { label: 'Slots', value: String(rb.slots.length) },
+          { label: 'Dauer', value: `${sched.totalDurationMinutes} Min` },
+          ...(checks.total > 0
+            ? [{ label: 'Checkliste', value: `${checks.done}/${checks.total}` }]
+            : [{ label: 'Slots', value: String(rb.slots.length) }]),
         ],
         updatedAt: rb.updatedAt,
       });

@@ -4,7 +4,7 @@ Modulares **Event-Runbook- & Ablaufplanungs-Plugin** für **SidelineOS (`@sideli
 
 ## Funktionsumfang
 
-- **Event-Runbooks, Entwürfe & Vorlagen:** Direktes Andocken an Kalender-Termine (`sideline://calendar/event/:id`) oder Vorab-Planung als Entwurf/Vorlage im Space- und persönlichen Bereich.
+- **Universal Entity-Embed & Privat↔Space-Bibliothek:** Runbooks werden wie Playbook-Spielzüge oder Videos explizit per Entity-Picker in Termine oder Beiträge eingebunden (kompakte Vorschau mit Zeitplan, Checkliste & Öffnen-Link). Eigene private Vorlagen, Bausteine und unverknüpfte Entwürfe sind für den Ersteller direkt im Space nutzbar und als eigenständige Kopie zwischen Privat und Space übertragbar.
 - **Zwei-Pass-Zeit-Engine:** Fortlaufende Zeitkette aus Startzeit + Dauer, optionale Fixzeit-Anker, **koppelbare parallele Zeitslots** mit automatischer Zeit-Verhandlung (Treffpunkte) sowie flexible Slots **„Bis zum nächsten Anker“**.
 - **3-Regeln-Kollaboration:** Sichtbarkeit, Verantwortung und delegiertes Schreibrecht je Block (Rollen, `userTags`, Mitglieder & freie Track-Labels) – serverseitig ohne Daten-Leak durchgesetzt.
 - **Erweiterbarer Block-Baukasten:** Eigene wiederkehrende Blocktypen in Inhalt und visueller Form gestalten und über das einheitliche **Import / Export**-Menü (`.runbook.json`, `.runbook-block.json`, `.runbook-pack.json`, `.runbook.md`, `pdfme`) austauschen.

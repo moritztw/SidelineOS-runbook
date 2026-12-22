@@ -14,7 +14,6 @@
     "db:plugin-schema",
     "grants:manage",
     "metrics:emit",
-    "ui:entity-slot",
     "ui:entity-embed"
   ],
   "navigation": {
@@ -87,29 +86,6 @@
       "defaultSpan": "half",
       "allowedSubjectModes": ["space", "viewer", "pin_creator", "member"],
       "defaultSubjectMode": "space"
-    }
-  ],
-  "entitySlots": [
-    {
-      "id": "calendar.event.detail.tab",
-      "targetEntityType": "event",
-      "label": "Runbook",
-      "region": "tab",
-      "placement": "tab"
-    },
-    {
-      "id": "calendar.event.card.badges",
-      "targetEntityType": "event",
-      "label": "Runbook-Status",
-      "region": "badge",
-      "placement": "card"
-    },
-    {
-      "id": "calendar.event.detail.header-action",
-      "targetEntityType": "event",
-      "label": "Runbook öffnen",
-      "region": "header-action",
-      "placement": "card"
     }
   ],
   "entityRoutes": [

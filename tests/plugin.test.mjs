@@ -19,11 +19,17 @@ test('Manifest-Vertrag (SDK v3.0): plugin.json vollständig & regelkonform', asy
   assert.ok(Array.isArray(manifest.navigation.sidebarGroups));
   assert.ok(manifest.navigation.sidebarGroups.length <= 3, 'Maximal 3 sidebarGroups erlaubt');
   assert.ok(manifest.permissions.includes('db:plugin-schema'));
-  assert.ok(manifest.permissions.includes('ui:entity-slot'));
+  assert.equal(manifest.permissions.includes('ui:entity-slot'), false);
   assert.ok(manifest.permissions.includes('ui:entity-embed'));
-  assert.equal(manifest.entitySlots.length, 3);
+  assert.equal(manifest.entitySlots, undefined);
   assert.equal(manifest.entities.length, 2);
   assert.equal(typeof manifest.author, 'string');
+
+  const planEntity = manifest.entities.find((e) => e.type === 'plan');
+  assert.ok(planEntity, 'Entity "plan" muss deklariert sein');
+  assert.equal(planEntity.pickerEnabled, true);
+  assert.deepEqual(planEntity.modes, ['chip', 'card', 'embed']);
+  assert.equal(planEntity.quickCreate?.routeSegment, 'new');
 
   // Strikte Prüfung analog SidelineOS-core validierePluginManifestV3
   for (const ent of manifest.entities) {

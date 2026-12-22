@@ -6,12 +6,15 @@ import {
   LayoutDashboard,
   Moon,
   Paperclip,
+  Plus,
   Search,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
   OpenEntityPickerOptions,
+  PickableEntityItem,
   PluginBackendKontext,
   PluginLaufzeitKontext,
   PluginSearchResultItem,
@@ -23,6 +26,8 @@ import type {
 import runbookPlugin from '../client/index';
 import { backendPlugin } from '../server/index';
 import { createInMemoryRunbookDb } from './inMemoryDb';
+
+type EmbedMode = 'chip' | 'card' | 'embed';
 
 interface SimulatedPersona {
   id: string;
@@ -103,6 +108,13 @@ const DEMO_CALENDAR_EVENTS = [
   },
 ];
 
+interface AttachedEmbedItem {
+  uri: string;
+  entityType: string;
+  id: string;
+  mode: EmbedMode;
+}
+
 export function PreviewHost() {
   const dbRef = useRef(createInMemoryRunbookDb(true));
   const grantsRef = useRef<ResourceGrantRecord[]>([]);
@@ -115,11 +127,27 @@ export function PreviewHost() {
   const [activeView, setActiveView] = useState('');
   const [selectedEventId, setSelectedEventId] = useState('evt-training-di');
   const [pickerState, setPickerState] = useState<OpenEntityPickerOptions | null>(null);
+  const [pickableRunbooks, setPickableRunbooks] = useState<readonly PickableEntityItem[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [searchHits, setSearchHits] = useState<PluginSearchResultItem[]>([]);
   const [homeResolved, setHomeResolved] = useState<ResolvedEntitySummary | null>(null);
   const [hostToast, setHostToast] = useState<string | null>(null);
+
+  // Simulierte explizit an einen Kalender-Termin angehängte Entities (wie Playbook/Video)
+  const [eventAttachments, setEventAttachments] = useState<Record<string, AttachedEmbedItem[]>>({
+    'evt-training-di': [
+      {
+        uri: 'sideline://runbook/plan/rb_training_w12',
+        entityType: 'plan',
+        id: 'rb_training_w12',
+        mode: 'embed',
+      },
+    ],
+    'evt-gameday-sa': [],
+  });
+  const [resolvedMap, setResolvedMap] = useState<Record<string, ResolvedEntitySummary>>({});
+  const [runbookPickerOpen, setRunbookPickerOpen] = useState(false);
 
   const persona = PERSONAS.find((p) => p.id === personaId) ?? PERSONAS[0];
   const isReadOnly =
@@ -223,7 +251,7 @@ export function PreviewHost() {
           kind: 'team',
           accentColor: '#15803d',
           status: 'ACTIVE',
-          effectiveRole: 'STAFF',
+          effectiveRole: persona.role === 'SPACE_ADMIN' || persona.role === 'STAFF' ? 'STAFF' : 'MEMBER',
           inheritedFromAncestor: false,
           tags: ['Offense'],
         },
@@ -283,8 +311,6 @@ export function PreviewHost() {
     };
   }, [scopeType, persona, spaceStatus, isReadOnly]);
 
-  // Synchroner Ref-Wrapper stellt sicher, dass Kind-useEffects beim Erst-Mount sofort
-  // das echte `backendPlugin.handleRequest` erreichen (kein Fallback auf Vite-HTML!).
   const fetchContextRef = useRef({ backendCtx, scopeType, spaceStatus });
   fetchContextRef.current = { backendCtx, scopeType, spaceStatus };
 
@@ -318,7 +344,7 @@ export function PreviewHost() {
         });
       }
 
-      // 2. Lose gekoppeltes Attendance-Plugin (Kopfzahlen pro Termin & Positionsgruppe)
+      // 2. Lose gekoppeltes Attendance-Plugin
       if (url.includes('/api/v3/plugins/attendance/')) {
         return new Response(
           JSON.stringify({
@@ -336,7 +362,7 @@ export function PreviewHost() {
         );
       }
 
-      // 3. Lose gekoppeltes pdfme Export-Plugin (Option A Direkt-PDF & Option C Handoff)
+      // 3. Lose gekoppeltes pdfme Export-Plugin
       if (url.includes('/api/v3/plugins/pdfme/')) {
         if (url.includes('/export/templates?module=runbook')) {
           return new Response(
@@ -409,96 +435,138 @@ export function PreviewHost() {
     };
   }, []);
 
-  const frontendCtx = useMemo<PluginLaufzeitKontext>(
-    () => {
-      const apiBaseUrl =
-        scopeType === 'space'
-          ? '/api/v3/plugins/runbook/spaces/space-herren'
-          : '/api/v3/plugins/runbook/me';
-      return {
-        pluginId: 'runbook',
-        locale: 'de',
-        apiBaseUrl,
-        apiFetch: async (subPfad: string, init?: RequestInit) => {
-          const host = globalThis as Record<string, unknown>;
-          const fn = host.__SIDELINEOS_RUNBOOK_FETCH__ as
-            | ((u: string, i?: RequestInit) => Promise<Response>)
-            | undefined;
-          const fullUrl = `${apiBaseUrl}${subPfad.startsWith('/') ? subPfad : `/${subPfad}`}`;
-          return fn ? fn(fullUrl, init) : fetch(fullUrl, init);
-        },
-        activeScope: backendCtx.activeScope,
-        space: backendCtx.space,
-        spaceBreadcrumbs: backendCtx.spaceBreadcrumbs,
-        effectiveRole: backendCtx.effectiveRole,
-        isReadOnly: backendCtx.isReadOnly,
-        lockInfo: backendCtx.lockInfo,
-        user: backendCtx.user,
-        userTags: backendCtx.userTags,
-        memberSpaces: backendCtx.memberSpaces,
-        activeView,
-        navigateToView: (seg: string) => {
-          setActiveView(seg);
+  const frontendCtx = useMemo<PluginLaufzeitKontext>(() => {
+    const apiBaseUrl =
+      scopeType === 'space'
+        ? '/api/v3/plugins/runbook/spaces/space-herren'
+        : '/api/v3/plugins/runbook/me';
+    return {
+      pluginId: 'runbook',
+      locale: 'de',
+      apiBaseUrl,
+      apiFetch: async (subPfad: string, init?: RequestInit) => {
+        const host = globalThis as Record<string, unknown>;
+        const fn = host.__SIDELINEOS_RUNBOOK_FETCH__ as
+          | ((u: string, i?: RequestInit) => Promise<Response>)
+          | undefined;
+        const fullUrl = `${apiBaseUrl}${subPfad.startsWith('/') ? subPfad : `/${subPfad}`}`;
+        return fn ? fn(fullUrl, init) : fetch(fullUrl, init);
+      },
+      activeScope: backendCtx.activeScope,
+      space: backendCtx.space,
+      spaceBreadcrumbs: backendCtx.spaceBreadcrumbs,
+      effectiveRole: backendCtx.effectiveRole,
+      isReadOnly: backendCtx.isReadOnly,
+      lockInfo: backendCtx.lockInfo,
+      user: backendCtx.user,
+      userTags: backendCtx.userTags,
+      memberSpaces: backendCtx.memberSpaces,
+      activeView,
+      navigateToView: (seg: string) => {
+        setActiveView(seg);
+        setHostSurface('app');
+      },
+      navigateToUri: (uri: string) => {
+        const planMatch = /^sideline:\/\/runbook\/plan\/([a-zA-Z0-9._-]+)$/.exec(uri);
+        if (planMatch) {
+          setActiveView(`/plan/${planMatch[1]}`);
           setHostSurface('app');
-        },
-        navigateToUri: (uri: string) => {
-          const planMatch = /^sideline:\/\/runbook\/plan\/([a-zA-Z0-9._-]+)$/.exec(uri);
-          if (planMatch) {
-            setActiveView(`/plan/${planMatch[1]}`);
-            setHostSurface('app');
-            return true;
-          }
-          const evMatch = /^sideline:\/\/calendar\/event\/([a-zA-Z0-9._-]+)$/.exec(uri);
-          if (evMatch) {
-            setSelectedEventId(evMatch[1]);
-            setHostSurface('calendar');
-            return true;
-          }
-          setHostToast(`Deep-Link ausgelöst: ${uri}`);
-          setTimeout(() => setHostToast(null), 3000);
           return true;
-        },
-        openEntityPicker: (opts) => setPickerState(opts),
-        renderEntity: ({ uri, onRemove }) => {
-          const known = PICKABLE_ECOSYSTEM_ENTITIES.find((e) => e.uri === uri);
-          const isPlay = uri.includes('playbook');
-          const isVideo = uri.includes('video');
-          return (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sl-border bg-sl-surface-2 text-xs text-sl-heading">
-              {isPlay ? (
-                <BookOpen className="w-3.5 h-3.5 text-sl-accent" />
-              ) : isVideo ? (
-                <Film className="w-3.5 h-3.5 text-sl-accent" />
-              ) : (
-                <Paperclip className="w-3.5 h-3.5 text-sl-accent" />
-              )}
+        }
+        const evMatch = /^sideline:\/\/calendar\/event\/([a-zA-Z0-9._-]+)$/.exec(uri);
+        if (evMatch) {
+          setSelectedEventId(evMatch[1]);
+          setHostSurface('calendar');
+          return true;
+        }
+        setHostToast(`Deep-Link ausgelöst: ${uri}`);
+        setTimeout(() => setHostToast(null), 3000);
+        return true;
+      },
+      openEntityPicker: (opts) => setPickerState(opts),
+      renderEntity: ({ uri, onRemove }) => {
+        const known = PICKABLE_ECOSYSTEM_ENTITIES.find((e) => e.uri === uri);
+        const isPlay = uri.includes('playbook');
+        const isVideo = uri.includes('video');
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sl-border bg-sl-surface-2 text-xs text-sl-heading">
+            {isPlay ? (
+              <BookOpen className="w-3.5 h-3.5 text-sl-accent" />
+            ) : isVideo ? (
+              <Film className="w-3.5 h-3.5 text-sl-accent" />
+            ) : (
+              <Paperclip className="w-3.5 h-3.5 text-sl-accent" />
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setHostToast(`Verknüpftes Objekt geöffnet: ${known?.title ?? uri}`);
+                setTimeout(() => setHostToast(null), 3000);
+              }}
+              className="hover:underline"
+            >
+              {known?.title ?? uri}
+            </button>
+            {onRemove && (
               <button
                 type="button"
-                onClick={() => {
-                  setHostToast(`Verknüpftes Objekt geöffnet: ${known?.title ?? uri}`);
-                  setTimeout(() => setHostToast(null), 3000);
-                }}
-                className="hover:underline"
+                onClick={onRemove}
+                className="text-sl-muted hover:text-sl-heading ml-0.5"
+                aria-label="Anhang entfernen"
               >
-                {known?.title ?? uri}
+                <X className="w-3 h-3" />
               </button>
-              {onRemove && (
-                <button
-                  type="button"
-                  onClick={onRemove}
-                  className="text-sl-muted hover:text-sl-heading ml-0.5"
-                  aria-label="Anhang entfernen"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </span>
-          );
-        },
-      };
-    },
-    [backendCtx, activeView, scopeType]
+            )}
+          </span>
+        );
+      },
+    };
+  }, [backendCtx, activeView, scopeType]);
+
+  // Angehängte Runbooks für das simulierte Kalender-Termindetail über resolveEntities auflösen
+  const activeAttachments = useMemo(
+    () => eventAttachments[selectedEventId] ?? [],
+    [eventAttachments, selectedEventId]
   );
+
+  useEffect(() => {
+    if (hostSurface !== 'calendar' || activeAttachments.length === 0) return;
+    let cancelled = false;
+    void backendPlugin
+      .resolveEntities?.(
+        {
+          requests: activeAttachments.map((a) => ({
+            uri: a.uri,
+            entityType: a.entityType,
+            id: a.id,
+          })),
+        },
+        backendCtx
+      )
+      .then((list) => {
+        if (cancelled || !list) return;
+        const map: Record<string, ResolvedEntitySummary> = {};
+        for (const item of list) map[item.uri] = item;
+        setResolvedMap(map);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostSurface, activeAttachments, backendCtx]);
+
+  // Pickable Runbooks laden, sobald der simulierte Runbook-Picker im Termin geöffnet wird
+  useEffect(() => {
+    if (!runbookPickerOpen) return;
+    let cancelled = false;
+    void backendPlugin
+      .listPickableEntities?.({ query: '', limit: 30 }, backendCtx)
+      .then((items) => {
+        if (!cancelled) setPickableRunbooks(items ?? []);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runbookPickerOpen, backendCtx]);
 
   // Home Preset laden, wenn Startseiten-Tab aktiv
   useEffect(() => {
@@ -532,14 +600,60 @@ export function PreviewHost() {
   }, [searchOpen, searchTerm, backendCtx]);
 
   const HauptAnsicht = runbookPlugin.HauptAnsicht;
-  const EntitySlot = runbookPlugin.EntitySlot;
   const EntityEmbed = runbookPlugin.EntityEmbed;
   const activeCalEvent =
     DEMO_CALENDAR_EVENTS.find((e) => e.eventId === selectedEventId) ?? DEMO_CALENDAR_EVENTS[0];
 
+  const handleAttachRunbookToEvent = (item: PickableEntityItem) => {
+    setEventAttachments((prev) => {
+      const curr = prev[selectedEventId] ?? [];
+      if (curr.some((a) => a.uri === item.uri)) return prev;
+      return {
+        ...prev,
+        [selectedEventId]: [
+          ...curr,
+          { uri: item.uri, entityType: item.entityType, id: item.id, mode: 'embed' },
+        ],
+      };
+    });
+    setRunbookPickerOpen(false);
+  };
+
+  const handleChangeEmbedMode = (uri: string, mode: EmbedMode) => {
+    setEventAttachments((prev) => ({
+      ...prev,
+      [selectedEventId]: (prev[selectedEventId] ?? []).map((a) =>
+        a.uri === uri ? { ...a, mode } : a
+      ),
+    }));
+  };
+
+  const handleDetachRunbookFromEvent = (uri: string) => {
+    setEventAttachments((prev) => ({
+      ...prev,
+      [selectedEventId]: (prev[selectedEventId] ?? []).filter((a) => a.uri !== uri),
+    }));
+  };
+
+  const pickerChoices = useMemo(() => {
+    if (!pickerState) return [];
+    if (pickerState.allowedTypes?.includes('event')) {
+      return DEMO_CALENDAR_EVENTS.map((ev) => ({
+        uri: ev.eventUri,
+        kind: 'item' as const,
+        pluginId: 'calendar',
+        entityType: 'event',
+        id: ev.eventId,
+        title: ev.title,
+        subtitle: `${ev.category} · ${ev.startTime} – ${ev.endTime} · ${ev.location}`,
+      }));
+    }
+    return PICKABLE_ECOSYSTEM_ENTITIES;
+  }, [pickerState]);
+
   return (
     <div className="min-h-screen bg-sl-canvas text-sl-text flex flex-col">
-      {/* 3-Zonen Top-Bar (streng nach Top-Bar-Vertrag) */}
+      {/* 3-Zonen Top-Bar */}
       <header className="sticky top-0 z-30 border-b border-sl-border bg-sl-surface/95 backdrop-blur-xs">
         <div className="max-w-[1440px] mx-auto px-6 h-14 flex items-center justify-between gap-8">
           <span className="font-display text-base font-semibold tracking-tight text-sl-heading whitespace-nowrap shrink-0">
@@ -568,7 +682,7 @@ export function PreviewHost() {
               }`}
             >
               <Calendar className="w-3.5 h-3.5" />
-              Kalender-Slots
+              Termin-Embed &amp; Picker
             </button>
             <button
               type="button"
@@ -669,54 +783,49 @@ export function PreviewHost() {
       <main className="max-w-[1440px] w-full mx-auto px-6 py-6 flex-1">
         {hostSurface === 'app' && HauptAnsicht && <HauptAnsicht ctx={frontendCtx} />}
 
-        {hostSurface === 'calendar' && EntitySlot && (
+        {hostSurface === 'calendar' && EntityEmbed && (
           <div className="space-y-6">
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <h1 className="font-display text-2xl font-semibold tracking-tight text-sl-heading">
-                Kalender-Integration (Entity-Slots)
+                Termin-Einbindung über Universal Entity-Embed
               </h1>
               <p className="text-xs text-sl-muted">
-                Demonstriert alle drei Kalender-Slots: Kachel-Badges (25ms-Coalescing), Header-Aktion
-                und den eingebetteten Runbook-Reiter im Termindetail.
+                Runbooks erscheinen nicht mehr automatisch in jedem Termin, sondern werden wie
+                Playbook-Spielzüge oder Videos gezielt per Entity-Picker angehängt.
               </p>
             </div>
 
-            {/* Kalender-Kacheln mit Badge-Slot */}
+            {/* Terminauswahl */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {DEMO_CALENDAR_EVENTS.map((ev) => (
-                <div
-                  key={ev.eventId}
-                  onClick={() => setSelectedEventId(ev.eventId)}
-                  className={`p-4 rounded-lg border cursor-pointer transition-colors space-y-2 ${
-                    selectedEventId === ev.eventId
-                      ? 'border-sl-accent bg-sl-surface'
-                      : 'border-sl-border bg-sl-surface hover:border-sl-heading'
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-xs text-sl-muted">
-                    <span>{ev.category}</span>
-                    <span className="font-mono tabular-nums">
-                      {ev.startTime} – {ev.endTime}
-                    </span>
+              {DEMO_CALENDAR_EVENTS.map((ev) => {
+                const count = (eventAttachments[ev.eventId] ?? []).length;
+                return (
+                  <div
+                    key={ev.eventId}
+                    onClick={() => setSelectedEventId(ev.eventId)}
+                    className={`p-4 rounded-lg border cursor-pointer transition-colors space-y-1.5 ${
+                      selectedEventId === ev.eventId
+                        ? 'border-sl-accent bg-sl-surface'
+                        : 'border-sl-border bg-sl-surface hover:border-sl-heading'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-sl-muted">
+                      <span>{ev.category}</span>
+                      <span className="font-mono tabular-nums">
+                        {ev.startTime} – {ev.endTime}
+                      </span>
+                    </div>
+                    <div className="text-sm font-semibold text-sl-heading">{ev.title}</div>
+                    <div className="text-xs text-sl-muted flex items-center justify-between">
+                      <span>{ev.location}</span>
+                      <span className="font-mono">{count} angehängt</span>
+                    </div>
                   </div>
-                  <div className="text-sm font-semibold text-sl-heading">{ev.title}</div>
-                  <div className="text-xs text-sl-muted">{ev.location}</div>
-                  <div className="pt-2 border-t border-sl-border/70">
-                    <EntitySlot
-                      ctx={frontendCtx}
-                      slotId="calendar.event.card.badges"
-                      entityType="event"
-                      entityUri={ev.eventUri}
-                      entityId={ev.eventId}
-                      entityTitle={ev.title}
-                      entityMeta={ev}
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
-            {/* Simuliertes Kalender-Termindetail mit Header-Action & Tab */}
+            {/* Simuliertes Termindetail mit expliziten Entity-Anhängen */}
             <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
               <div className="p-5 border-b border-sl-border flex flex-wrap items-center justify-between gap-4">
                 <div>
@@ -730,28 +839,82 @@ export function PreviewHost() {
                     {activeCalEvent.title}
                   </h2>
                 </div>
-                <EntitySlot
-                  ctx={frontendCtx}
-                  slotId="calendar.event.detail.header-action"
-                  entityType="event"
-                  entityUri={activeCalEvent.eventUri}
-                  entityId={activeCalEvent.eventId}
-                  entityTitle={activeCalEvent.title}
-                  entityMeta={activeCalEvent}
-                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRunbookPickerOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-sl-accent text-white hover:opacity-90"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Runbook anhängen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => frontendCtx.navigateToView('new')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-sl-border bg-sl-surface-2 text-sl-heading hover:bg-sl-canvas"
+                  >
+                    Neu anlegen (quickCreate)
+                  </button>
+                </div>
               </div>
 
-              <div className="p-5 bg-sl-canvas/50">
-                <EntitySlot
-                  key={`${activeCalEvent.eventId}-${personaId}-${scopeType}`}
-                  ctx={frontendCtx}
-                  slotId="calendar.event.detail.tab"
-                  entityType="event"
-                  entityUri={activeCalEvent.eventUri}
-                  entityId={activeCalEvent.eventId}
-                  entityTitle={activeCalEvent.title}
-                  entityMeta={activeCalEvent}
-                />
+              <div className="p-5 bg-sl-canvas/50 space-y-4">
+                {activeAttachments.length === 0 ? (
+                  <div className="p-8 rounded-lg border border-dashed border-sl-border text-center space-y-2">
+                    <p className="text-sm font-medium text-sl-heading">
+                      Kein Runbook an diesen Termin angehängt
+                    </p>
+                    <p className="text-xs text-sl-muted">
+                      Klicke auf „Runbook anhängen“, um ein bestehendes Ablauf-Runbook als Chip,
+                      Karte oder kompaktes Embed einzubinden.
+                    </p>
+                  </div>
+                ) : (
+                  activeAttachments.map((att) => (
+                    <div key={att.uri} className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-sl-muted font-mono">{att.uri}</span>
+                        <div className="flex items-center gap-2">
+                          <div className="inline-flex items-center gap-1 p-0.5 rounded-md bg-sl-surface-2 border border-sl-border">
+                            {(['chip', 'card', 'embed'] as const).map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => handleChangeEmbedMode(att.uri, m)}
+                                className={`px-2 py-0.5 text-[11px] font-medium rounded ${
+                                  att.mode === m
+                                    ? 'bg-sl-surface text-sl-heading'
+                                    : 'text-sl-muted hover:text-sl-heading'
+                                }`}
+                              >
+                                {m}
+                              </button>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDetachRunbookFromEvent(att.uri)}
+                            className="p-1 text-sl-muted hover:text-red-600"
+                            aria-label="Anhang entfernen"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <EntityEmbed
+                        key={`${att.uri}-${att.mode}-${personaId}-${scopeType}`}
+                        ctx={frontendCtx}
+                        uri={att.uri}
+                        entityType={att.entityType}
+                        entityId={att.id}
+                        kind="item"
+                        mode={att.mode}
+                        resolved={resolvedMap[att.uri]}
+                      />
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -775,7 +938,7 @@ export function PreviewHost() {
                 entityType={homeResolved.entityType}
                 entityId={homeResolved.id}
                 kind={homeResolved.kind}
-                mode="card"
+                mode="embed"
                 resolved={homeResolved}
               />
             )}
@@ -783,7 +946,46 @@ export function PreviewHost() {
         )}
       </main>
 
-      {/* Simulierter Core-Entity-Picker (Playbook, Video, Drills) */}
+      {/* Simulierter Runbook-Entity-Picker für Termin-Anhänge */}
+      {runbookPickerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-sl-border">
+              <h3 className="text-sm font-semibold text-sl-heading">
+                Runbook an Termin anhängen (listPickableEntities)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRunbookPickerOpen(false)}
+                className="p-1 text-sl-muted hover:text-sl-heading"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 space-y-1.5 max-h-80 overflow-y-auto">
+              {pickableRunbooks.length === 0 ? (
+                <p className="text-xs text-sl-muted p-3">Keine auswählbaren Runbooks gefunden.</p>
+              ) : (
+                pickableRunbooks.map((item) => (
+                  <button
+                    key={item.uri}
+                    type="button"
+                    onClick={() => handleAttachRunbookToEvent(item)}
+                    className="w-full text-left p-3 rounded-lg border border-sl-border bg-sl-canvas hover:border-sl-accent transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-sl-heading">{item.title}</div>
+                    {item.subtitle && (
+                      <div className="text-[11px] text-sl-muted mt-0.5">{item.subtitle}</div>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Simulierter Core-Entity-Picker (Playbook, Video, Drills oder Kalender-Termine) */}
       {pickerState && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md rounded-xl border border-sl-border bg-sl-surface shadow-xl overflow-hidden">
@@ -800,7 +1002,7 @@ export function PreviewHost() {
               </button>
             </div>
             <div className="p-3 space-y-1.5">
-              {PICKABLE_ECOSYSTEM_ENTITIES.map((item) => (
+              {pickerChoices.map((item) => (
                 <button
                   key={item.uri}
                   type="button"

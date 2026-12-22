@@ -4,10 +4,11 @@ import type {
   BlockDefinition,
   CouplingMode,
   EventSnapshot,
-  RunbookBadgeSummary,
+  PersonalLibraryData,
   RunbookKind,
   RunbookRecord,
   SlotCoupling,
+  TransferItemType,
 } from '../domain/types';
 
 export interface RunbookBootstrapData {
@@ -18,6 +19,7 @@ export interface RunbookBootstrapData {
   isReadOnly: boolean;
   runbooks: RunbookRecord[];
   blockDefinitions: BlockDefinition[];
+  personalLibrary?: PersonalLibraryData;
 }
 
 export interface PdfmeTemplateInfo {
@@ -92,11 +94,11 @@ export const runbookApi = {
     return jsonRequest<RunbookBootstrapData>(`${getRunbookApiBase(ctx)}/bootstrap`);
   },
 
-  getByEvent(
+  getRunbook(
     ctx: PluginLaufzeitKontext,
-    eventId: string
-  ): Promise<{ runbook: RunbookRecord | null; eventUri: string }> {
-    return jsonRequest(`${getRunbookApiBase(ctx)}/by-event/${encodeURIComponent(eventId)}`);
+    runbookId: string
+  ): Promise<{ runbook: RunbookRecord }> {
+    return jsonRequest(`${getRunbookApiBase(ctx)}/runbooks/${encodeURIComponent(runbookId)}`);
   },
 
   createRunbook(
@@ -113,8 +115,28 @@ export const runbookApi = {
       eventUri?: string | null;
       eventSnapshot?: EventSnapshot | null;
     }
-  ): Promise<{ runbook: RunbookRecord }> {
+  ): Promise<{ runbook: RunbookRecord; copiedBlockDefinitions?: BlockDefinition[] }> {
     return jsonRequest(`${getRunbookApiBase(ctx)}/runbooks`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  transferItem(
+    ctx: PluginLaufzeitKontext,
+    payload: {
+      itemType: TransferItemType;
+      sourceId: string;
+      targetScopeType: 'user' | 'space';
+      targetScopeId?: string;
+    }
+  ): Promise<{
+    itemType: TransferItemType;
+    runbook?: RunbookRecord;
+    blockDefinition?: BlockDefinition;
+    copiedBlockDefinitions?: BlockDefinition[];
+  }> {
+    return jsonRequest(`${getRunbookApiBase(ctx)}/transfer`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -275,66 +297,6 @@ export const runbookApi = {
     });
   },
 };
-
-// --- 25ms-Coalescing-Batcher für Calendar Event-Card Badges (verhindert N+1) ---
-
-interface PendingBadgeRequest {
-  eventUri: string;
-  resolve: (summary: RunbookBadgeSummary) => void;
-  reject: (err: unknown) => void;
-}
-
-const badgeQueues = new Map<
-  string,
-  { timer: ReturnType<typeof setTimeout> | null; ctx: PluginLaufzeitKontext; items: PendingBadgeRequest[] }
->();
-
-export function fetchEventBadgeSummaryCoalesced(
-  ctx: PluginLaufzeitKontext,
-  eventUri: string
-): Promise<RunbookBadgeSummary> {
-  const base = getRunbookApiBase(ctx);
-  return new Promise((resolve, reject) => {
-    let queue = badgeQueues.get(base);
-    if (!queue) {
-      queue = { timer: null, ctx, items: [] };
-      badgeQueues.set(base, queue);
-    }
-    queue.ctx = ctx;
-    queue.items.push({ eventUri, resolve, reject });
-
-    if (!queue.timer) {
-      queue.timer = setTimeout(async () => {
-        const batch = queue!.items.splice(0, queue!.items.length);
-        queue!.timer = null;
-        const uniqueUris = Array.from(new Set(batch.map((b) => b.eventUri)));
-        try {
-          const data = await jsonRequest<{ summaries: Record<string, RunbookBadgeSummary> }>(
-            `${base}/entities/summary`,
-            {
-              method: 'POST',
-              body: JSON.stringify({ eventUris: uniqueUris }),
-            }
-          );
-          for (const req of batch) {
-            req.resolve(
-              data.summaries[req.eventUri] ?? {
-                eventUri: req.eventUri,
-                eventId: req.eventUri,
-                hasRunbook: false,
-                slotCount: 0,
-                checklistDone: 0,
-                checklistTotal: 0,
-              }
-            );
-          }
-        } catch (err) {
-          for (const req of batch) req.reject(err);
-        }
-      }, 25);
-    }
-  });
-}
 
 // --- Lose gekoppelter Attendance-Adapter (stilles Fallback bei 404/403) ---
 

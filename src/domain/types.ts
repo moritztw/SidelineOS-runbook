@@ -235,17 +235,13 @@ export interface ActorContext {
   scopeId: string;
 }
 
-export interface RunbookBadgeSummary {
-  eventUri: string;
-  eventId: string;
-  hasRunbook: boolean;
-  runbookId?: string;
-  title?: string;
-  slotCount: number;
-  checklistDone: number;
-  checklistTotal: number;
-  status?: RunbookStatus;
+export interface PersonalLibraryData {
+  templates: RunbookRecord[];
+  drafts: RunbookRecord[];
+  blockDefinitions: BlockDefinition[];
 }
+
+export type TransferItemType = 'runbook' | 'block_definition';
 
 export interface AttendanceSummaryData {
   available: boolean;
